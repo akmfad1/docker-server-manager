@@ -1,29 +1,29 @@
-﻿<div dir="rtl">
+<div dir="rtl">
 
-#  Docker Server Manager
+# 🐳 Docker Server Manager
 
-یک منوی تعاملی قدرتمند به زبان Bash برای مدیریت سرویسهای Docker امنیت بکاپ مانیتورینگ شبکه SSH کرونجاب و بیشتر  همه از یک رابط ترمینالی.
+یک منوی تعاملی قدرتمند به زبان Bash برای مدیریت سرویس‌های Docker، امنیت، بکاپ، مانیتورینگ، شبکه، SSH، کرون‌جاب و بیشتر — همه از یک رابط ترمینالی.
 
-> **طراحی شده برای سرورهای Ubuntu/Debian با Docker Compose**
+> **طراحی‌شده برای سرورهای Ubuntu/Debian با Docker Compose**
 
 ---
 
-##  امکانات
+## ✨ امکانات
 
-| دستهبندی | قابلیتها |
+| دسته‌بندی | قابلیت‌ها |
 |-----------|-----------|
-|  **پروژههای Docker** | Up / Down / Restart / Logs / Exec / Pull / Auto-Update برای هر پروژه |
-|  **مانیتورینگ** | htop حافظه پورتها رویدادهای Docker Health Check کانتینرها منابع CPU/MEM |
-|  **امنیت** | Firewall (UFW) SSH Config Fail2Ban CrowdSec آدیت امنیتی ArvanCloud Whitelist |
-|  **بکاپ و ریکاوری** | بکاپ فایلهای Compose Docker Volumes دیتابیس (PG/MySQL/Mongo) |
-|  **شبکه** | شبکههای Docker iptables مسیرها DNS تست سرعت و اتصال |
-|  **سیستم** | دیسک apt update سرویسهای خراب Crontab نصب بسته |
-|  **تنظیمات** | منطقه زمانی hostname |
-|  **بروزرسانی خودکار** | آپدیت مستقیم از GitHub با میانبر `u` |
+| 🐳 **پروژه‌های Docker** | Up / Down / Restart / Logs / Exec / Pull / Auto-Update برای هر پروژه |
+| 📊 **مانیتورینگ** | htop، حافظه، پورت‌ها، رویدادهای Docker، Health Check کانتینرها، منابع CPU/MEM |
+| 🔒 **امنیت** | Firewall (UFW)، SSH Config، Fail2Ban، CrowdSec، آدیت امنیتی، ArvanCloud Whitelist |
+| 💾 **بکاپ** | فایل‌های پیکربندی پروژه‌ها، Docker Volumes، دیتابیس (PostgreSQL / MySQL / MariaDB / MongoDB) |
+| 🌐 **شبکه** | شبکه‌های Docker، iptables، مسیرها، DNS، تست سرعت و اتصال |
+| 🖥️ **سیستم** | دیسک، apt update، سرویس‌های خراب، Crontab، نصب بسته |
+| ⚙️ **تنظیمات** | منطقه زمانی، hostname |
+| 🔄 **بروزرسانی** | آپدیت مستقیم از GitHub با میانبر `u` |
 
 ---
 
-##  نصب
+## 📦 نصب
 
 ### نصب یک‌خطی (پیشنهادی)
 
@@ -49,9 +49,9 @@ chmod +x /usr/local/bin/dockermenu
 
 ---
 
-##  اولین اجرا
+## 🚀 اولین اجرا
 
-در اولین راه‌اندازی یک ویزارد از شما مسیر پروژه‌های Docker را میپرسد:
+در اولین راه‌اندازی، یک ویزارد از شما مسیر پروژه‌های Docker را می‌پرسد:
 
 </div>
 
@@ -65,52 +65,52 @@ Enter your Docker projects base directory [/root/docker-services]:
 
 <div dir="rtl">
 
-پیکربندی در مسیر `~/.config/dockermenu/config` ذخیره میشود.
+پیکربندی در مسیر `~/.config/dockermenu/config` ذخیره می‌شود.
 
 ---
 
-##  ساختار دایرکتوری
+## 📁 ساختار دایرکتوری
 
-مسیر BASE_DIR باید شامل یک پوشه به ازای هر پروژه با فایل `docker-compose.yml` باشد:
+مسیر `BASE_DIR` باید برای هر پروژه یک پوشه با فایل Compose داشته باشد. نام‌های `docker-compose.yml`، `docker-compose.yaml`، `compose.yml` و `compose.yaml` شناخته می‌شوند:
 
 </div>
 
 ```
 /root/docker-services/
- nginx-proxy/
-    docker-compose.yml
- nextjs-app/
-    docker-compose.yml
- monitoring/
-     docker-compose.yml
+├── nginx-proxy/
+│   └── docker-compose.yml
+├── nextjs-app/
+│   └── compose.yaml
+├── monitoring/
+│   └── docker-compose.yml
+└── backups/                 (ساخته‌شده توسط برنامه)
+    ├── compose/
+    ├── db/
+    └── volumes/
 ```
 
 <div dir="rtl">
 
 ---
 
-##  ساختار منو  نسخه ..
+## 🗂️ ساختار منو
 
 </div>
 
 ```
-Docker Server Manager  v1.0.5
+Docker Server Manager
 ---------------------------------
-
-   نسخه جدید: v1.0.x  برای بروزرسانی u بزنید  
-
+Version: 1.0.6
 
 System Information:
   OS:        Ubuntu 24.04 LTS
   IP:        x.x.x.x
-  Firewall:  active
-  Docker:     Installed & Running
-  CrowdSec:   Installed
+  Firewall:  Status: active
+  Docker:    ✓ Installed & Running
+  CrowdSec:  ✓ Installed
 
-Tip: Press e to exit | u to update
-
-1) nginx-proxy
-2) nextjs-app
+1) nextjs-app
+2) nginx-proxy
 3) Monitoring
 4) Docker Management
 5) Backup & Restore
@@ -118,15 +118,13 @@ Tip: Press e to exit | u to update
 7) Security
 8) System
 9) Settings
-10) Update dockermenu  [u]
+10) Update dockermenu
 11) Exit
 ```
 
 <div dir="rtl">
 
----
-
-###  منوی پروژه (برای هر پروژه Docker)
+### 🐳 منوی پروژه
 
 </div>
 
@@ -149,9 +147,7 @@ Tip: Press e to exit | u to update
 
 <div dir="rtl">
 
----
-
-###  منوی Monitoring
+### 📊 منوی Monitoring
 
 </div>
 
@@ -172,9 +168,7 @@ Tip: Press e to exit | u to update
 
 <div dir="rtl">
 
----
-
-###  منوی Docker Management
+### 🧰 منوی Docker Management
 
 </div>
 
@@ -193,9 +187,9 @@ Tip: Press e to exit | u to update
 
 <div dir="rtl">
 
----
+همه گزینه‌های Prune پیش از پاک‌سازی تأیید می‌گیرند.
 
-###  منوی Backup & Restore
+### 💾 منوی Backup & Restore
 
 </div>
 
@@ -208,9 +202,12 @@ Tip: Press e to exit | u to update
 
 <div dir="rtl">
 
----
+- بکاپ‌ها در `BASE_DIR/backups` ذخیره می‌شوند و فقط برای مالک خواندنی‌اند، چون رمزها و فایل‌های `.env` را در خود دارند.
+- **بکاپ compose** فقط فایل‌های پیکربندی را می‌گیرد: فایل‌های تا ۱ مگابایت و تا سه پوشه عمق. پوشه‌های داده را شامل نمی‌شود.
+- **بکاپ دیتابیس** رمز را از متغیرهای همان کانتینر می‌خواند. اگر dump شکست بخورد، خطا نشان داده می‌شود و فایل ناقص باقی نمی‌ماند.
+- بازیابی هنوز در منو نیست و باید دستی انجام شود.
 
-###  منوی Network
+### 🌐 منوی Network
 
 </div>
 
@@ -228,21 +225,22 @@ Tip: Press e to exit | u to update
 
 <div dir="rtl">
 
-#### زیرمنوی DNS Management:
+**DNS Management** (نیازمند `systemd-resolved`):
 
 </div>
 
 ```
 1) Custom DNS
-2) Public DNS (Google & Cloudflare  8.8.8.8 / 1.1.1.1)
-3) Shecan  178.22.122.100
-4) Infrastructure (زیرساخت)  217.218.127.127
+2) Public DNS       8.8.8.8 / 1.1.1.1
+3) Shecan           178.22.122.100 / 185.51.200.2
+4) Infrastructure   217.218.127.127 / 217.218.155.155
 5) Reset to Default (DHCP)
+6) Back
 ```
 
 <div dir="rtl">
 
-#### زیرمنوی Network Testing:
+**Network Testing:**
 
 </div>
 
@@ -253,15 +251,14 @@ Tip: Press e to exit | u to update
 4) Network interface info (ip addr)
 5) Network routes
 6) Speed test (download test)
-7) Speedtest CLI (Ookla)
-8) DNS servers (systemd-resolved)
+7) Speedtest CLI (Ookla Speedtest)
+8) DNS servers being used (systemd-resolved)
+9) Back
 ```
 
 <div dir="rtl">
 
----
-
-###  منوی Security
+### 🔒 منوی Security
 
 </div>
 
@@ -279,11 +276,15 @@ Tip: Press e to exit | u to update
 
 <div dir="rtl">
 
-**ویزارد SSH** قبل از اعمال بکاپ میگیرد syntax را بررسی میکند و منتظر تأیید از ترمینال دوم میماند.
+**ویزارد SSH:**
+- مقدارهای مؤثر را نشان می‌دهد، از جمله تنظیمات `sshd_config.d`.
+- پیش از تغییر بکاپ می‌گیرد و پیش از ری‌استارت، تنظیمات را با `sshd -t` بررسی می‌کند.
+- اگر UFW فعال باشد، پورت تازه را باز می‌کند.
+- منتظر تأیید ورود از ترمینال دوم می‌ماند. اگر تا ۳ دقیقه تأیید نشود یا اتصال قطع شود، تنظیمات قبلی خودکار برمی‌گردد.
 
----
+**ArvanCloud Whitelist** فهرست IP را از سایت رسمی آروان می‌گیرد و اگر در دسترس نبود، از نسخه داخلی استفاده می‌کند.
 
-###  منوی System
+### 🖥️ منوی System
 
 </div>
 
@@ -299,9 +300,7 @@ Tip: Press e to exit | u to update
 
 <div dir="rtl">
 
----
-
-###  منوی Settings
+### ⚙️ منوی Settings
 
 </div>
 
@@ -317,42 +316,39 @@ Tip: Press e to exit | u to update
 
 ---
 
-##  میانبرهای صفحه‌کلید
+## ⌨️ میانبرهای صفحه‌کلید
 
 | کلید | عملکرد |
 |------|--------|
-| `u` / `U` | بروزرسانی فوری dockermenu (هنگام وجود نسخه جدید) |
-| `b` / `B` | برگشت به منوی قبلی |
-| `e` / `E` | خروج از برنامه |
+| `u` | بروزرسانی dockermenu (در منوی اصلی) |
+| `b` | برگشت به منوی قبلی |
+| `e` | خروج از برنامه |
+| `Ctrl+C` | در نمایش زنده (لاگ، stats) برگشت به منو؛ هنگام انتخاب گزینه، خروج از برنامه |
 
 ---
 
-##  سیستم بروزرسانی هوشمند
+## 🔄 بروزرسانی
 
-هر بار اجرا نسخه از GitHub در پسزمینه بررسی میشود. در صورت وجود نسخه جدید:
-- بنر نسخه جدید در بالای منو نمایش داده میشود
-- میانبر `u` برای بروزرسانی فوری فعال میشود
-- آیتم Update در منو برجسته میشود
+در هر اجرا، نسخه تازه در پس‌زمینه از GitHub بررسی می‌شود. اگر نسخه تازه‌ای باشد، بنر آن بالای منو نمایش داده می‌شود و با `u` می‌توانید بروزرسانی کنید.
 
 ---
 
-##  پیش‌نیازها
+## 📋 پیش‌نیازها
 
 | مورد | توضیح |
 |------|-------|
 | سیستم‌عامل | Ubuntu 20.04+ / Debian 11+ |
-| Bash | نسخه 4.0+ |
-| Docker | در صورت نبود نصب خودکار پیشنهاد میشود |
-| Docker Compose | نسخه V2 |
+| Bash | نسخه 4.4+ |
+| Docker | در صورت نبود، نصب خودکار پیشنهاد می‌شود |
+| Docker Compose | نسخه V2 (دستور `docker compose`) |
 | sudo | برای عملیات سیستمی |
-| curl | برای بروزرسانی خودکار |
+| curl | برای بروزرسانی |
 
-### اختیاری
-- `htop`, `ufw`, `fail2ban`, `crowdsec`, `sysstat`, `trivy`, `speedtest`
+**اختیاری:** `htop`، `ufw`، `fail2ban`، `crowdsec`، `sysstat`، `trivy`، `speedtest`
 
 ---
 
-##  پیکربندی
+## 🔧 پیکربندی
 
 فایل: `~/.config/dockermenu/config`
 
@@ -366,41 +362,46 @@ BASE_DIR="/root/docker-services"
 
 ---
 
-##  لاگها
+## 📝 لاگ‌ها
 
-تمام عملیات در `/var/log/dockermenu.log` ثبت میشود.
-
----
-
-##  تاریخچه نسخه‌ها
-
-### .. (جاری)
-- ** منوی Security**: یکپارچهسازی Firewall SSH Fail2Ban CrowdSec ArvanCloud و آدیت
-- ** منوی Backup & Restore**: بکاپ compose volumes دیتابیس در یک منو
-- ** Network بهبودیافته**: DNS Management و Network Testing اضافه شد
-- ** Monitoring سادهشده**: حذف موارد تکراری تمرکز بر مانیتورینگ
-- ** System بهینهشده**: موارد منتقلشده به منوهای تخصصی
-- ** میانبر `u` برای آپدیت فوری**
-- ** نصب Speedtest با Fallback خودکار**
-
-### ..
-- بکاپ Docker Volumes و پایگاه داده (PG/MySQL/Mongo)
-- مدیریت لاگ Docker
-- Fail2Ban Management
-- Health Check کانتینرها
-- Resource Management
-- آدیت امنیتی کانتینرها
-- DNS Management و Network Testing
-- ویزارد SSH
-
-### ..
-- Crontab Manager با ویزارد
-- Package Installer
-- سیستم بروزرسانی async
+عملیات انجام‌شده در `/var/log/dockermenu.log` ثبت می‌شود.
 
 ---
 
-##  توسعه و مشارکت
+## 🆕 تاریخچه نسخه‌ها
+
+### 1.0.6
+- **بکاپ دیتابیس:** dump ناموفق دیگر موفق گزارش نمی‌شود؛ پشتیبانی از `mariadb-dump`، رمزهای `MARIADB_ROOT_PASSWORD` و فایلی، و MongoDB دارای رمز؛ رمز MySQL دیگر در فهرست پروسس‌ها دیده نمی‌شود
+- **بکاپ compose:** به‌جای `/tmp` در `BASE_DIR/backups/compose` و بدون داده‌ها و بکاپ‌های قبلی
+- **ویزارد SSH:** بررسی پیش از ری‌استارت، پشتیبانی از `sshd_config.d`، باز کردن پورت در UFW و برگشت خودکار
+- **رفع پیام‌های موفقیت نادرست:** DNS دلخواه، پاک‌سازی journal و نصب بسته‌ها
+- **منوها:** `Ctrl+C` در نمایش زنده به منو برمی‌گردد؛ منوی منابع در دسترس است؛ Prune تأیید می‌گیرد؛ همه نام‌های فایل Compose شناخته می‌شوند
+- فهرست IP آروان از منبع رسمی، تست سرعت واقعی و نصب Speedtest روی ARM
+
+### 1.0.5
+- **منوی Security:** یکپارچه‌سازی Firewall، SSH، Fail2Ban، CrowdSec، ArvanCloud و آدیت
+- **منوی Backup & Restore:** بکاپ compose، volumes و دیتابیس در یک منو
+- **منوی Network:** افزودن DNS Management و Network Testing
+- میانبر `u` برای بروزرسانی
+
+### 1.0.4
+- روش جایگزین برای نصب Speedtest
+
+### 1.0.3
+- Health Check کانتینرها، مدیریت منابع، بکاپ دیتابیس و آدیت امنیتی
+
+### 1.0.2
+- بکاپ Docker Volumes، مدیریت لاگ Docker و Fail2Ban
+
+### 1.0.1
+- منوی Docker Management و Package Installer، مدیریت DNS و تست شبکه
+
+### 1.0.0
+- انتشار اولیه
+
+---
+
+## 🤝 توسعه و مشارکت
 
 </div>
 
@@ -415,14 +416,14 @@ chmod +x dockermenu.sh install.sh
 
 ---
 
-##  لایسنس
+## 📄 لایسنس
 
-MIT License  استفاده و تغییر آزاد است.
+[MIT](LICENSE) — استفاده و تغییر آزاد است.
 
 ---
 
 <p align="center">
-ساختهشده با  برای مدیریت آسان سرورهای لینوکس
+ساخته‌شده با ❤️ برای مدیریت آسان سرورهای لینوکس
 <br><br>
 <a href="https://github.com/akmfad1/docker-server-manager">github.com/akmfad1/docker-server-manager</a>
 </p>

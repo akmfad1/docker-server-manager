@@ -1,5 +1,5 @@
 #!/bin/bash
-# Version: 1.0.5
+# Version: 1.0.6
 # Docker Server Manager - https://github.com/akmfad1/docker-server-manager
 
 GITHUB_REPO="akmfad1/docker-server-manager"
@@ -10,6 +10,7 @@ CONFIG_FILE="$HOME/.config/dockermenu/config"
 LOG_FILE="/var/log/dockermenu.log"
 BASE_DIR="/root/docker-services"
 UPDATE_CACHE_FILE="/tmp/dockermenu_update_cache"
+SSH_REVERT_UNIT="dockermenu-ssh-revert"
 
 # Extract current version from script header
 CURRENT_VERSION=$(grep -m1 '^# Version:' "$0" | awk '{print $3}')
@@ -21,7 +22,14 @@ CYAN='\033[0;36m'
 NC='\033[0m'
 
 # Handle Ctrl+C gracefully
-trap 'echo -e "\n${RED}برنامه با دستور کاربر متوقف شد.${NC}"; exit 130' SIGINT
+on_interrupt() {
+    # $1 is the command that was running: at a prompt quit, in a live view (logs, stats) go back to the menu
+    case "$1" in
+        read*|select*) echo -e "\n${RED}برنامه با دستور کاربر متوقف شد.${NC}"; exit 130 ;;
+    esac
+    echo ""
+}
+trap 'on_interrupt "$BASH_COMMAND"' SIGINT
 
 log_action() {
     echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >> "$LOG_FILE"
@@ -186,8 +194,10 @@ self_update() {
 install_docker() {
     echo -e "${YELLOW}Installing Docker...${NC}"
     sudo apt update && sudo apt upgrade -y
-    curl -fsSL https://get.docker.com -o /tmp/get-docker.sh
-    sudo sh /tmp/get-docker.sh
+    if ! { curl -fsSL https://get.docker.com -o /tmp/get-docker.sh && sudo sh /tmp/get-docker.sh; }; then
+        echo -e "${RED}Docker installation failed.${NC}"
+        exit 1
+    fi
     sudo usermod -aG docker "$USER"
     rm -f /tmp/get-docker.sh
     echo -e "${GREEN}Docker installed successfully.${NC}"
@@ -200,9 +210,11 @@ install_docker() {
 install_crowdsec() {
     echo -e "${YELLOW}Installing CrowdSec...${NC}"
     curl -s https://install.crowdsec.net | sudo sh
-    sudo apt install -y crowdsec
-    sudo apt install -y crowdsec-firewall-bouncer-iptables
-    echo -e "${GREEN}CrowdSec installed successfully.${NC}"
+    if sudo apt install -y crowdsec crowdsec-firewall-bouncer-iptables; then
+        echo -e "${GREEN}CrowdSec installed successfully.${NC}"
+    else
+        echo -e "${RED}CrowdSec installation failed.${NC}"
+    fi
     pause
 }
 
@@ -218,22 +230,21 @@ install_speedtest() {
 
     # fallback method if packagecloud script fails (e.g. network or repo issues)
     echo -e "${YELLOW}Primary installation failed, attempting manual download...${NC}"
-    if command -v wget &>/dev/null; then
-        wget -O speedtest.tgz "https://install.speedtest.net/app/cli/ookla-speedtest-1.2.0-linux-x86_64.tgz"
-        if tar -xzf speedtest.tgz && sudo mv speedtest /usr/local/bin/; then
-            echo -e "${GREEN}Speedtest CLI installed via manual download.${NC}"
-            speedtest --version
-            rm -f speedtest.tgz
-            pause
-            return
-        fi
+    local arch tmp_dir
+    case "$(uname -m)" in
+        aarch64|arm64) arch="aarch64" ;;
+        armv7l) arch="armhf" ;;
+        *) arch="$(uname -m)" ;;
+    esac
+    tmp_dir=$(mktemp -d)
+    if curl -fsSL "https://install.speedtest.net/app/cli/ookla-speedtest-1.2.0-linux-${arch}.tgz" | tar -xz -C "$tmp_dir" \
+        && sudo install -m 755 "$tmp_dir/speedtest" /usr/local/bin/speedtest; then
+        echo -e "${GREEN}Speedtest CLI installed via manual download.${NC}"
+        speedtest --version
+    else
+        echo -e "${RED}Failed to install Speedtest CLI for $arch. Check the network and try again.${NC}"
     fi
-
-    echo -e "${RED}Failed to install Speedtest CLI. Check network or try manual steps described in the script.${NC}"
-    echo "Manual install instructions:"
-    echo "  wget -O speedtest.tgz \"https://install.speedtest.net/app/cli/ookla-speedtest-1.2.0-linux-x86_64.tgz\""
-    echo "  tar -xzf speedtest.tgz"
-    echo "  sudo mv speedtest /usr/local/bin/"
+    rm -rf "$tmp_dir"
     pause
 } # end install_speedtest
 # tests:
@@ -241,6 +252,12 @@ install_speedtest() {
 # speedtest -s 4427        # Finland-Helsinki-DNA Oy
 # speedtest -s 19035       # Germany-Berlin-Vodafone
 # speedtest -s 10923       # United States-Chicago
+
+# Create a folder under BASE_DIR/backups and print its path. Backups hold secrets, so new folders are private.
+_backup_dir() {
+    local dir="$BASE_DIR/backups/$1"
+    (umask 077; mkdir -p "$dir") && echo "$dir"
+}
 
 backup_docker_volumes() {
     clear
@@ -256,26 +273,27 @@ backup_docker_volumes() {
     fi
     
     echo -e "${YELLOW}Available volumes:${NC}"
-    PS3="Select volume to backup (0 to cancel): "
+    local PS3="Select volume to backup (0 to cancel): "
     select vol in "${volumes[@]}" "Back"; do
         if [[ "$vol" == "Back" || -z "$vol" ]]; then
             break
         elif [[ -n "$vol" ]]; then
-            local backup_dir="$BASE_DIR/backups"
-            local backup_file="$backup_dir/volume_backup_${vol}_$(date +%Y%m%d_%H%M%S).tar.gz"
+            local backup_dir backup_file
+            backup_dir=$(_backup_dir volumes) || { pause; return; }
+            backup_file="$backup_dir/volume_backup_${vol}_$(date +%Y%m%d_%H%M%S).tar.gz"
             
-            mkdir -p "$backup_dir"
             echo -e "${YELLOW}Backing up volume: $vol${NC}"
             echo -e "${YELLOW}Output: $backup_file${NC}"
             echo ""
             
-            if docker run --rm -v "$vol":/volume -v "$backup_dir":/backup alpine tar -czf "/backup/$(basename "$backup_file")" -C /volume ./; then
+            if docker run --rm -v "$vol":/volume -v "$backup_dir":/backup alpine sh -c 'umask 077; tar -czf "$1" -C /volume ./' sh "/backup/$(basename "$backup_file")"; then
                 local size=$(du -h "$backup_file" | awk '{print $1}')
                 echo -e "${GREEN}✓ Backup completed successfully!${NC}"
                 echo -e "${GREEN}Size: $size${NC}"
                 log_action "Docker volume backup: $vol -> $(basename "$backup_file") ($size)"
             else
                 echo -e "${RED}✗ Backup failed!${NC}"
+                rm -f "$backup_file"
             fi
             pause
             break
@@ -291,7 +309,7 @@ manage_docker_logs() {
     echo ""
     echo "1) View Docker log disk usage"
     echo "2) Truncate all Docker container logs (clear without stopping)"
-    echo "3) Clear Docker daemon logs"
+    echo "3) Clean system journal (includes Docker daemon logs)"
     echo "4) Back"
     echo ""
     
@@ -310,18 +328,26 @@ manage_docker_logs() {
             read -p "Continue? (y/N): " confirm
             if [[ "$confirm" =~ ^[yY]$ ]]; then
                 echo -e "${YELLOW}Truncating Docker logs...${NC}"
-                sudo find /var/lib/docker/containers -name "*-json.log" -exec truncate -s 0 {} \;
-                echo -e "${GREEN}✓ All Docker logs truncated successfully!${NC}"
-                log_action "Docker logs truncated"
+                if sudo find /var/lib/docker/containers -name "*-json.log" -exec truncate -s 0 {} +; then
+                    echo -e "${GREEN}✓ All Docker logs truncated successfully!${NC}"
+                    log_action "Docker logs truncated"
+                else
+                    echo -e "${RED}✗ Truncating failed!${NC}"
+                fi
             fi
             pause
             ;;
         3)
-            echo -e "${YELLOW}Clearing Docker daemon journal logs...${NC}"
-            sudo journalctl --vacuum=time=7d 2>/dev/null
-            sudo journalctl --vacuum=size=100M 2>/dev/null
-            echo -e "${GREEN}✓ Docker daemon logs cleaned!${NC}"
-            log_action "Docker daemon logs cleaned"
+            echo -e "${RED}This removes journal logs of ALL services older than 7 days or beyond 100 MB.${NC}"
+            read -p "Continue? (y/N): " confirm
+            if [[ "$confirm" =~ ^[yY]$ ]]; then
+                if sudo journalctl --vacuum-time=7d --vacuum-size=100M; then
+                    echo -e "${GREEN}✓ System journal cleaned!${NC}"
+                    log_action "System journal cleaned"
+                else
+                    echo -e "${RED}✗ Cleaning failed!${NC}"
+                fi
+            fi
             pause
             ;;
         4) return ;;
@@ -335,10 +361,12 @@ fail2ban_menu() {
         read -p "Install fail2ban now? (y/N): " confirm
         if [[ "$confirm" =~ ^[yY]$ ]]; then
             echo -e "${YELLOW}Installing fail2ban...${NC}"
-            sudo apt update && sudo apt install -y fail2ban
-            sudo systemctl enable fail2ban
-            sudo systemctl start fail2ban
-            echo -e "${GREEN}fail2ban installed and started.${NC}"
+            if sudo apt update && sudo apt install -y fail2ban && sudo systemctl enable --now fail2ban; then
+                echo -e "${GREEN}fail2ban installed and started.${NC}"
+            else
+                echo -e "${RED}fail2ban installation failed.${NC}"
+                pause; return
+            fi
         else
             pause
             return
@@ -492,11 +520,11 @@ resource_menu() {
         read -p "Select: " choice
         case $choice in
             1)
-                docker stats --format "table {{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}\t{{.MemLimit}}\t{{.NetIO}}\t{{.BlockIO}}"
+                docker stats --format "table {{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}\t{{.MemPerc}}\t{{.NetIO}}\t{{.BlockIO}}"
                 ;;
             2)
                 echo -e "${YELLOW}Resource Snapshot:${NC}"
-                docker stats --no-stream --format "table {{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}\t{{.MemLimit}}\t{{.NetIO}}\t{{.BlockIO}}"
+                docker stats --no-stream --format "table {{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}\t{{.MemPerc}}\t{{.NetIO}}\t{{.BlockIO}}"
                 pause
                 ;;
             3)
@@ -548,73 +576,92 @@ resource_menu() {
     done
 }
 
+_db_engine() {
+    case "${1,,}" in
+        *postgres*|*pgvector*|*postgis*|*timescale*) echo postgres ;;
+        *mysql*|*mariadb*) echo mysql ;;
+        *mongo*) echo mongo ;;
+    esac
+}
+
+# Dump all databases of a container to a gzip file. Fails when the dump itself fails, not only gzip.
+# Passwords are read inside the container. Returns 42 when no MySQL root password is known;
+# call again with MYSQL_PWD set in that case.
+_db_dump() {
+    local container="$1" engine="$2" file="$3" cmd
+    case "$engine" in
+        postgres)
+            cmd='exec pg_dumpall -U "${POSTGRES_USER:-postgres}"' ;;
+        mysql)
+            cmd='p="${MYSQL_PWD:-${MARIADB_ROOT_PASSWORD:-$MYSQL_ROOT_PASSWORD}}"
+                f="${MARIADB_ROOT_PASSWORD_FILE:-$MYSQL_ROOT_PASSWORD_FILE}"
+                if [ -z "$p" ] && [ -n "$f" ]; then p=$(cat "$f"); fi
+                [ -n "$p" ] || [ -n "${MYSQL_PWD+set}" ] || exit 42
+                export MYSQL_PWD="$p"
+                exec "$(command -v mariadb-dump || command -v mysqldump)" -uroot --all-databases --single-transaction --routines --events' ;;
+        mongo)
+            cmd='if [ -n "$MONGO_INITDB_ROOT_USERNAME" ]; then
+                    exec mongodump --quiet --archive --authenticationDatabase admin -u "$MONGO_INITDB_ROOT_USERNAME" -p "$MONGO_INITDB_ROOT_PASSWORD"
+                fi
+                exec mongodump --quiet --archive' ;;
+    esac
+    (
+        umask 077
+        set -o pipefail
+        docker exec ${MYSQL_PWD+-e MYSQL_PWD} "$container" sh -c "$cmd" | gzip > "$file"
+    )
+}
+
 db_backup_menu() {
     clear
     echo -e "${YELLOW}=== Database Backup ===${NC}"
     echo ""
 
-    # Auto-detect database containers
-    mapfile -t db_containers < <(docker ps --format "{{.Names}}" | grep -iE "postgres|mysql|mariadb|mongo")
+    # Auto-detect database containers by image, then by name
+    local name image engine db_containers=()
+    local -A engines=()
+    while read -r name image; do
+        engine=$(_db_engine "$image")
+        engine="${engine:-$(_db_engine "$name")}"
+        if [[ -n "$engine" ]]; then
+            db_containers+=("$name")
+            engines[$name]="$engine"
+        fi
+    done < <(docker ps --format "{{.Names}} {{.Image}}")
 
     if [[ ${#db_containers[@]} -eq 0 ]]; then
         echo -e "${RED}No database containers detected (postgres/mysql/mariadb/mongo).${NC}"
         pause; return
     fi
 
-    local backup_dir="$BASE_DIR/backups/db"
-    mkdir -p "$backup_dir"
+    local backup_dir
+    backup_dir=$(_backup_dir db) || { pause; return; }
 
     echo -e "${YELLOW}Detected database containers:${NC}"
-    PS3="Select container to backup: "
+    local PS3="Select container to backup: "
     select container in "${db_containers[@]}" "Back"; do
         [[ "$container" == "Back" || -z "$container" ]] && return
 
-        local db_type timestamp backup_file
-        timestamp=$(date +%Y%m%d_%H%M%S)
+        local ext="sql.gz" backup_file status size mysql_pass
+        engine="${engines[$container]}"
+        [[ "$engine" == "mongo" ]] && ext="archive.gz"
+        backup_file="$backup_dir/${engine}_backup_${container}_$(date +%Y%m%d_%H%M%S).${ext}"
 
-        if echo "$container" | grep -qi "postgres"; then
-            backup_file="$backup_dir/pg_backup_${container}_${timestamp}.sql.gz"
-            echo -e "${YELLOW}Backing up PostgreSQL: $container${NC}"
-            local pg_user
-            pg_user=$(docker exec "$container" bash -c 'echo $POSTGRES_USER' 2>/dev/null)
-            pg_user="${pg_user:-postgres}"
-            if docker exec "$container" pg_dumpall -U "$pg_user" 2>/dev/null | gzip > "$backup_file"; then
-                local size; size=$(du -h "$backup_file" | awk '{print $1}')
-                echo -e "${GREEN}✓ PostgreSQL backup saved: $(basename "$backup_file") ($size)${NC}"
-                log_action "DB backup: PostgreSQL $container -> $(basename "$backup_file") ($size)"
-            else
-                echo -e "${RED}✗ PostgreSQL backup failed!${NC}"
-                rm -f "$backup_file"
-            fi
+        echo -e "${YELLOW}Backing up $engine: $container${NC}"
+        _db_dump "$container" "$engine" "$backup_file"; status=$?
+        if [[ $status -eq 42 ]]; then
+            read -rsp "Enter MySQL root password (empty if none): " mysql_pass; echo ""
+            MYSQL_PWD="$mysql_pass" _db_dump "$container" "$engine" "$backup_file"; status=$?
+        fi
 
-        elif echo "$container" | grep -qiE "mysql|mariadb"; then
-            backup_file="$backup_dir/mysql_backup_${container}_${timestamp}.sql.gz"
-            echo -e "${YELLOW}Backing up MySQL/MariaDB: $container${NC}"
-            local mysql_pass
-            mysql_pass=$(docker exec "$container" bash -c 'echo $MYSQL_ROOT_PASSWORD' 2>/dev/null)
-            if [[ -z "$mysql_pass" ]]; then
-                read -sp "Enter MySQL root password: " mysql_pass; echo ""
-            fi
-            if docker exec "$container" mysqldump --all-databases -u root -p"$mysql_pass" 2>/dev/null | gzip > "$backup_file"; then
-                local size; size=$(du -h "$backup_file" | awk '{print $1}')
-                echo -e "${GREEN}✓ MySQL backup saved: $(basename "$backup_file") ($size)${NC}"
-                log_action "DB backup: MySQL $container -> $(basename "$backup_file") ($size)"
-            else
-                echo -e "${RED}✗ MySQL backup failed!${NC}"
-                rm -f "$backup_file"
-            fi
-
-        elif echo "$container" | grep -qi "mongo"; then
-            backup_file="$backup_dir/mongo_backup_${container}_${timestamp}.tar.gz"
-            echo -e "${YELLOW}Backing up MongoDB: $container${NC}"
-            if docker exec "$container" mongodump --archive 2>/dev/null | gzip > "$backup_file"; then
-                local size; size=$(du -h "$backup_file" | awk '{print $1}')
-                echo -e "${GREEN}✓ MongoDB backup saved: $(basename "$backup_file") ($size)${NC}"
-                log_action "DB backup: MongoDB $container -> $(basename "$backup_file") ($size)"
-            else
-                echo -e "${RED}✗ MongoDB backup failed!${NC}"
-                rm -f "$backup_file"
-            fi
+        if [[ $status -eq 0 ]]; then
+            size=$(du -h "$backup_file" | awk '{print $1}')
+            echo -e "${GREEN}✓ Backup saved: $(basename "$backup_file") ($size)${NC}"
+            log_action "DB backup: $engine $container -> $(basename "$backup_file") ($size)"
+        else
+            echo -e "${RED}✗ Backup failed! See the error above.${NC}"
+            log_action "DB backup FAILED: $engine $container"
+            rm -f "$backup_file"
         fi
 
         echo ""
@@ -623,6 +670,30 @@ db_backup_menu() {
         pause
         break
     done
+}
+
+# Config files only. Bind-mounted data is larger or deeper and needs the volume/database backup.
+backup_compose_files() {
+    local backup_dir backup_file files
+    backup_dir=$(_backup_dir compose) || { pause; return; }
+    backup_file="$backup_dir/compose_backup_$(date +%Y%m%d_%H%M%S).tar.gz"
+
+    mapfile -d '' -t files < <(cd "$BASE_DIR" && find . -maxdepth 4 \
+        \( -path ./backups -o -name node_modules -o -name .git \) -prune -o \
+        \( -type f -o -type l \) -size -1025k -print0)
+
+    if [[ ${#files[@]} -eq 0 ]]; then
+        echo -e "${RED}No files found in $BASE_DIR${NC}"
+    elif (umask 077; tar -czf "$backup_file" -C "$BASE_DIR" --null -T <(printf '%s\0' "${files[@]}")); then
+        echo -e "${GREEN}✓ Backup saved: $backup_file (${#files[@]} files)${NC}"
+        echo -e "${YELLOW}Included: files up to 1 MB, up to 3 folders deep. Databases and data folders are NOT included.${NC}"
+        echo -e "${YELLOW}The archive contains .env files: keep it private.${NC}"
+        log_action "Compose backup: $(basename "$backup_file") (${#files[@]} files)"
+    else
+        echo -e "${RED}✗ Backup failed! See the error above.${NC}"
+        rm -f "$backup_file"
+    fi
+    pause
 }
 
 security_audit() {
@@ -706,6 +777,11 @@ security_audit() {
     pause
 }
 
+# Built-in copy of https://www.arvancloud.ir/en/ips.txt (2026-12-27)
+ARVAN_RANGES="185.143.232.0/22 188.229.116.16/30 94.101.182.0/27 2.144.3.128/28 37.32.16.0/27
+37.32.17.0/27 37.32.18.0/27 37.32.19.0/27 185.215.232.0/22 178.131.120.48/28
+94.101.183.0/28 78.157.36.112/28 95.38.61.80/28 193.24.119.0/29"
+
 apply_arvan_whitelist() {
     clear
     echo -e "${YELLOW}=== ArvanCloud Whitelist Configuration ===${NC}"
@@ -728,30 +804,30 @@ apply_arvan_whitelist() {
     # Create parser directory if it doesn't exist
     sudo mkdir -p /etc/crowdsec/parsers/s02-enrich
     
+    # Official list, or the built-in copy when it cannot be downloaded
+    local ranges
+    ranges=$(curl -fsSL --max-time 10 https://www.arvancloud.ir/en/ips.txt 2>/dev/null | tr -d '\r' \
+        | grep -xE '([0-9]{1,3}\.){3}[0-9]{1,3}/(1[6-9]|2[0-9]|3[0-2])')
+    if [[ -z "$ranges" ]]; then
+        echo -e "${YELLOW}Could not download the official IP list. Using the built-in copy.${NC}"
+        ranges="$ARVAN_RANGES"
+    fi
+
     # Create the whitelist file
-    sudo tee /etc/crowdsec/parsers/s02-enrich/arvan-whitelist.yaml > /dev/null <<'EOF'
-name: crowdsecurity/arvan-whitelist
-description: "Whitelist ArvanCloud IPs"
-whitelist:
-  reason: "ArvanCloud CDN Nodes"
-  cidr:
-    - "185.143.232.0/22"
-    - "188.229.116.16/30"
-    - "94.101.182.0/27"
-    - "2.144.3.128/28"
-    - "37.32.16.0/27"
-    - "37.32.17.0/27"
-    - "37.32.18.0/27"
-    - "37.32.19.0/27"
-    - "185.215.232.0/22"
-    - "178.131.120.48/28"
-EOF
+    {
+        echo 'name: crowdsecurity/arvan-whitelist'
+        echo 'description: "Whitelist ArvanCloud IPs"'
+        echo 'whitelist:'
+        echo '  reason: "ArvanCloud CDN Nodes"'
+        echo '  cidr:'
+        printf '    - "%s"\n' $ranges
+    } | sudo tee /etc/crowdsec/parsers/s02-enrich/arvan-whitelist.yaml > /dev/null
     
     echo -e "${GREEN}✓ Whitelist file created successfully${NC}"
     echo ""
     echo -e "${YELLOW}Testing CrowdSec configuration...${NC}"
     
-    if sudo crowdsec -t 2>&1 | grep -q "config: Ok"; then
+    if sudo crowdsec -t &>/dev/null; then
         echo -e "${GREEN}✓ Configuration test passed${NC}"
         echo ""
         echo -e "${YELLOW}Restarting CrowdSec service...${NC}"
@@ -809,7 +885,7 @@ check_requirements() {
 }
 
 get_projects() {
-    find "$BASE_DIR" -maxdepth 2 -name "docker-compose.yml" -exec dirname {} \;
+    find "$BASE_DIR" -maxdepth 2 \( -name "docker-compose.y*ml" -o -name "compose.y*ml" \) -printf '%h\n' | sort -u
 }
 
 select_service() {
@@ -931,9 +1007,7 @@ project_menu() {
                 read -p "Continue? (y/N): " confirm
                 if [[ "$confirm" =~ ^[yY]$ ]]; then
                     log_action "$PROJECT_NAME - auto update"
-                    docker compose pull
-                    docker compose up -d
-                    docker image prune -f
+                    docker compose pull && docker compose up -d && docker image prune -f
                 fi
                 pause
                 ;;
@@ -958,18 +1032,13 @@ monitoring_menu() {
         echo "3)  Memory (free -h)"
         echo "4)  Open ports (ss -tulpn)"
         echo "5)  Docker journal (live)"
-        echo "6)  UFW status"
-        echo "7)  CrowdSec metrics"
-        echo "8)  CrowdSec decisions"
-        echo "9)  CrowdSec - Apply ArvanCloud Whitelist"
-        echo "10) Docker events (last 1h)"
-        echo "11) Top memory processes"
-        echo "12) Disk I/O (iostat)"
-        echo "13) Last logins"
-        echo "14) Failed SSH logins (today)"
-        echo "15) Health check all services"
-        echo "16) Security audit"
-        echo "17) Back"
+        echo "6)  Docker events (last 1h)"
+        echo "7)  Top memory processes"
+        echo "8)  Disk I/O (iostat)"
+        echo "9)  Last logins"
+        echo "10) Health check all services"
+        echo "11) Resource limits & usage"
+        echo "12) Back"
 
         read -p "Select: " choice
 
@@ -979,30 +1048,13 @@ monitoring_menu() {
             3)  free -h; pause ;;
             4)  ss -tulpn; pause ;;
             5)  sudo journalctl -u docker -f ;;
-            6)  sudo ufw status verbose; pause ;;
-            7)  if ! command -v cscli &>/dev/null; then
-                    echo -e "${YELLOW}CrowdSec is not installed.${NC}"
-                    read -p "Install CrowdSec now? (y/N): " confirm
-                    [[ "$confirm" =~ ^[yY]$ ]] && install_crowdsec
-                else
-                    sudo cscli metrics; pause
-                fi ;;
-            8)  if ! command -v cscli &>/dev/null; then
-                    echo -e "${YELLOW}CrowdSec is not installed.${NC}"
-                    read -p "Install CrowdSec now? (y/N): " confirm
-                    [[ "$confirm" =~ ^[yY]$ ]] && install_crowdsec
-                else
-                    sudo cscli decisions list; pause
-                fi ;;
-            9)  apply_arvan_whitelist ;;
-            10) docker events --since 1h --until "$(date -u +%Y-%m-%dT%H:%M:%SZ)"; pause ;;
-            11) ps aux --sort=-%mem | head -15; pause ;;
-            12) iostat -xz 1 5 2>/dev/null || echo "iostat not found (install sysstat)"; pause ;;
-            13) last -n 20; pause ;;
-            14) sudo journalctl -u ssh --since today | grep -i "failed\|invalid\|refused" | tail -30; pause ;;
-            15) health_check_all ;;
-            16) security_audit ;;
-            17) break ;;
+            6)  docker events --since 1h --until "$(date -u +%Y-%m-%dT%H:%M:%SZ)"; pause ;;
+            7)  ps aux --sort=-%mem | head -15; pause ;;
+            8)  iostat -xz 1 5 2>/dev/null || echo "iostat not found (install sysstat)"; pause ;;
+            9)  last -n 20; pause ;;
+            10) health_check_all ;;
+            11) resource_menu ;;
+            12) break ;;
             b|B) break ;;
             e|E) exit 0 ;;
             *)  echo "Invalid option";;
@@ -1114,8 +1166,11 @@ _pkg_install() {
     else
         echo -e "${YELLOW}Installing: ${to_install[*]}${NC}"
         sudo apt update -qq
-        sudo apt install -y "${to_install[@]}"
-        echo -e "${GREEN}Done.${NC}"
+        if sudo apt install -y "${to_install[@]}"; then
+            echo -e "${GREEN}Done.${NC}"
+        else
+            echo -e "${RED}✗ Installation failed. See the error above.${NC}"
+        fi
     fi
     pause
 }
@@ -1142,7 +1197,9 @@ package_installer_menu() {
                 _pkg_install \
                     htop ncdu iotop nethogs vnstat nmap net-tools dnsutils \
                     curl wget git nano vim unzip zip tree jq rsync sysstat \
-                    fail2ban ufw certbot tmux speedtest
+                    fail2ban ufw certbot tmux
+                # Not in the Ubuntu/Debian repositories
+                command -v speedtest &>/dev/null || install_speedtest
                 ;;
             2)
                 _pkg_install htop nethogs vnstat nmap net-tools dnsutils
@@ -1173,7 +1230,7 @@ package_installer_menu() {
                 printf "%-30s %s\n" "Package" "Status"
                 printf "%-30s %s\n" "-------" "------"
                 for pkg in "${all_pkgs[@]}"; do
-                    if dpkg -s "$pkg" &>/dev/null; then
+                    if dpkg -s "$pkg" &>/dev/null || command -v "$pkg" &>/dev/null; then
                         printf "%-30s ${GREEN}%s${NC}\n" "$pkg" "installed"
                     else
                         printf "%-30s ${RED}%s${NC}\n" "$pkg" "not installed"
@@ -1247,9 +1304,9 @@ docker_global_menu() {
             4)  read -p "Restart Docker service? (y/N): " confirm
                 [[ "$confirm" =~ ^[yY]$ ]] && sudo systemctl restart docker
                 pause ;;
-            5)  docker container prune -f; pause ;;
-            6)  docker volume prune -f; pause ;;
-            7)  docker network prune -f; pause ;;
+            5)  docker container prune; pause ;;
+            6)  docker volume prune; pause ;;
+            7)  docker network prune; pause ;;
             8)  echo -e "${RED}This removes ALL unused Docker data (images, containers, volumes, networks)!${NC}"
                 read -p "Continue? (y/N): " confirm
                 [[ "$confirm" =~ ^[yY]$ ]] && docker system prune -af --volumes
@@ -1298,7 +1355,7 @@ network_menu() {
                     pause; break
                 done
                 ;;
-            4) docker network prune -f; pause ;;
+            4) docker network prune; pause ;;
             5) ip route show; pause ;;
             6) sudo iptables -L -n --line-numbers 2>/dev/null; pause ;;
             7) dns_menu ;;
@@ -1311,18 +1368,44 @@ network_menu() {
     done
 }
 
+# Effective sshd value(s), including sshd_config.d drop-ins and defaults. Several ports are joined by spaces.
+_sshd_value() {
+    sudo mkdir -p /run/sshd   # missing while ssh is socket-activated; sshd -T and -t need it
+    sudo sshd -T 2>/dev/null | awk -v k="$1" '$1 == k { printf "%s%s", sep, $2; sep = " " }'
+}
+
+# Put back the SSH setup saved by ssh_change_settings
+_ssh_revert() {
+    echo -e "${RED}Reverting SSH settings...${NC}"
+    sudo systemctl stop "$SSH_REVERT_UNIT.timer" 2>/dev/null
+    sudo bash "$1/revert.sh"
+    echo -e "${YELLOW}Original SSH settings restored.${NC}"
+    log_action "SSH config change reverted"
+}
+
 ssh_change_settings() {
     clear
     echo -e "${YELLOW}=== SSH Settings Wizard ===${NC}"
     echo ""
 
-    local cur_port cur_maxtries cur_grace cur_maxsess
-    cur_port=$(grep -E "^Port " /etc/ssh/sshd_config 2>/dev/null | awk '{print $2}'); cur_port="${cur_port:-22}"
-    cur_maxtries=$(grep -E "^MaxAuthTries " /etc/ssh/sshd_config 2>/dev/null | awk '{print $2}'); cur_maxtries="${cur_maxtries:-3}"
-    cur_grace=$(grep -E "^LoginGraceTime " /etc/ssh/sshd_config 2>/dev/null | awk '{print $2}'); cur_grace="${cur_grace:-20}"
-    cur_maxsess=$(grep -E "^MaxSessions " /etc/ssh/sshd_config 2>/dev/null | awk '{print $2}'); cur_maxsess="${cur_maxsess:-5}"
+    if systemctl is-active --quiet "$SSH_REVERT_UNIT.timer"; then
+        echo -e "${RED}An earlier unconfirmed SSH change is about to be reverted. Try again in 3 minutes.${NC}"
+        pause; return
+    fi
 
-    echo -e "  ${YELLOW}Port${NC}            : Max failed attempts before disconnect"
+    local cur_port cur_maxtries cur_grace cur_maxsess
+    cur_port=$(_sshd_value port)
+    if [[ -z "$cur_port" ]]; then
+        echo -e "${RED}Cannot read the SSH configuration:${NC}"
+        sudo sshd -t
+        pause; return
+    fi
+    cur_maxtries=$(_sshd_value maxauthtries)
+    cur_grace=$(_sshd_value logingracetime)
+    cur_maxsess=$(_sshd_value maxsessions)
+
+    local new_port new_maxtries new_grace new_maxsess
+    echo -e "  ${YELLOW}Port${NC}            : Port SSH listens on"
     read -p "  Port [$cur_port]: " new_port; new_port="${new_port:-$cur_port}"
 
     echo -e "  ${YELLOW}MaxAuthTries${NC}    : Max failed attempts before disconnect"
@@ -1334,6 +1417,25 @@ ssh_change_settings() {
     echo -e "  ${YELLOW}MaxSessions${NC}     : Max simultaneous sessions per connection"
     read -p "  MaxSessions [$cur_maxsess]: " new_maxsess; new_maxsess="${new_maxsess:-$cur_maxsess}"
 
+    if [[ ! "$new_port $new_maxtries $new_grace $new_maxsess" =~ ^[0-9]{1,5}(\ [0-9]{1,5})+$ ]]; then
+        echo -e "${RED}All values must be numbers. Nothing was changed.${NC}"
+        pause; return
+    fi
+
+    local p added_ports=()
+    for p in $new_port; do
+        if [[ ! "$p" =~ ^[1-9] || "$p" -gt 65535 ]]; then
+            echo -e "${RED}Invalid port: $p${NC}"
+            pause; return
+        fi
+        [[ " $cur_port " == *" $p "* ]] && continue
+        if [[ -n "$(sudo ss -tlnH "sport = :$p")" ]]; then
+            echo -e "${RED}Port $p is already used by another program.${NC}"
+            pause; return
+        fi
+        added_ports+=("$p")
+    done
+
     echo ""
     echo -e "${YELLOW}--- Summary ---${NC}"
     echo "  Port           : $new_port"
@@ -1344,59 +1446,106 @@ ssh_change_settings() {
     read -p "Apply these settings? (y/N): " confirm
     [[ ! "$confirm" =~ ^[yY]$ ]] && { echo "Cancelled."; pause; return; }
 
-    # Backup
-    local backup_file="/etc/ssh/sshd_config.bak.$(date +%F-%H%M%S)"
-    sudo cp /etc/ssh/sshd_config "$backup_file"
-    echo -e "${GREEN}Backup saved: $backup_file${NC}"
-
-    # Helper to update or append a setting
-    _apply_sshd() {
-        local key="$1" val="$2"
-        if sudo grep -qE "^${key} " /etc/ssh/sshd_config; then
-            sudo sed -i "s|^${key} .*|${key} ${val}|" /etc/ssh/sshd_config
-        elif sudo grep -qE "^#${key} " /etc/ssh/sshd_config; then
-            sudo sed -i "s|^#${key} .*|${key} ${val}|" /etc/ssh/sshd_config
+    # Backup, plus a script that undoes everything below
+    local backup_dir
+    backup_dir="/etc/ssh/dockermenu-backup.$(date +%F-%H%M%S)"
+    if ! { sudo mkdir -m 700 "$backup_dir" && sudo cp -a /etc/ssh/sshd_config "$backup_dir/"; }; then
+        echo -e "${RED}Backup failed. Nothing was changed.${NC}"
+        pause; return
+    fi
+    local conf_files=(/etc/ssh/sshd_config) f
+    for f in /etc/ssh/sshd_config.d/*.conf; do
+        [[ -f "$f" ]] && conf_files+=("$f")
+    done
+    [[ -d /etc/ssh/sshd_config.d ]] && sudo cp -a /etc/ssh/sshd_config.d "$backup_dir/"
+    local socket_used=false
+    systemctl is-enabled --quiet ssh.socket 2>/dev/null && socket_used=true
+    {
+        echo "cp -a '$backup_dir/sshd_config' /etc/ssh/sshd_config"
+        echo "[ -d '$backup_dir/sshd_config.d' ] && cp -a '$backup_dir/sshd_config.d/.' /etc/ssh/sshd_config.d/"
+        if $socket_used; then
+            echo "systemctl disable --now ssh.service"
+            echo "systemctl daemon-reload"
+            echo "systemctl enable --now ssh.socket"
         else
-            echo "${key} ${val}" | sudo tee -a /etc/ssh/sshd_config > /dev/null
+            echo "systemctl restart ssh"
         fi
-    }
+    } | sudo tee "$backup_dir/revert.sh" > /dev/null
+    echo -e "${GREEN}Backup saved: $backup_dir${NC}"
 
-    _apply_sshd "Port"           "$new_port"
-    _apply_sshd "MaxAuthTries"   "$new_maxtries"
-    _apply_sshd "LoginGraceTime" "$new_grace"
-    _apply_sshd "MaxSessions"    "$new_maxsess"
+    # sshd uses the first value it reads, so our block goes on top, before Include and Match.
+    # Port is different: every Port line adds a listener, so the old ones are commented out.
+    sudo sed -i '/^# BEGIN dockermenu$/,/^# END dockermenu$/d' /etc/ssh/sshd_config
+    sudo sed -i -E 's/^[[:space:]]*Port[[:space:]=]/#&/I' "${conf_files[@]}"
+    {
+        echo "# BEGIN dockermenu"
+        printf 'Port %s\n' $new_port
+        echo "MaxAuthTries $new_maxtries"
+        echo "LoginGraceTime $new_grace"
+        echo "MaxSessions $new_maxsess"
+        echo "# END dockermenu"
+        sudo cat /etc/ssh/sshd_config
+    } | sudo tee "$backup_dir/sshd_config.new" > /dev/null
+    sudo cp "$backup_dir/sshd_config.new" /etc/ssh/sshd_config
 
-    echo -e "${YELLOW}Disabling ssh.socket, enabling ssh.service...${NC}"
-    sudo systemctl disable ssh.socket 2>/dev/null
-    sudo systemctl stop    ssh.socket 2>/dev/null
-    sudo systemctl enable  ssh.service
-    sudo systemctl restart ssh.service 2>/dev/null
-
-    echo -e "${YELLOW}Active SSH listeners:${NC}"
-    sudo ss -tlnp | grep ssh
-
-    echo ""
     echo -e "${YELLOW}Running config syntax test (sshd -t)...${NC}"
     if ! sudo sshd -t; then
-        echo -e "${RED}Config has errors! Reverting backup...${NC}"
-        sudo cp "$backup_file" /etc/ssh/sshd_config
-        sudo systemctl restart ssh
+        echo -e "${RED}Config has errors!${NC}"
+        _ssh_revert "$backup_dir"
         pause; return
     fi
     echo -e "${GREEN}Config syntax OK.${NC}"
 
+    # Open new ports in the firewall before sshd moves to them
+    if sudo ufw status 2>/dev/null | grep -q "^Status: active"; then
+        for p in "${added_ports[@]}"; do
+            if sudo ufw allow "$p/tcp" comment "SSH (dockermenu)" | grep -q "^Rule added"; then
+                echo "ufw delete allow $p/tcp" | sudo tee -a "$backup_dir/revert.sh" > /dev/null
+                echo -e "${GREEN}Firewall: port $p/tcp opened.${NC}"
+            fi
+        done
+    fi
+
+    # Undo automatically if the connection is lost before the new settings are confirmed
+    if ! sudo systemd-run --quiet --collect --unit="$SSH_REVERT_UNIT" --on-active=180 \
+            --timer-property=AccuracySec=1s /bin/bash "$backup_dir/revert.sh"; then
+        echo -e "${RED}Could not schedule the automatic revert.${NC}"
+        _ssh_revert "$backup_dir"
+        pause; return
+    fi
+
+    if $socket_used; then
+        echo -e "${YELLOW}Disabling ssh.socket, enabling ssh.service...${NC}"
+        sudo systemctl disable --now ssh.socket
+        sudo systemctl enable ssh.service
+    fi
+    sudo systemctl restart ssh
+    sleep 1
+
+    echo -e "${YELLOW}Active SSH listeners:${NC}"
+    sudo ss -tlnp | grep ssh
+    for p in $new_port; do
+        if [[ -z "$(sudo ss -tlnH "sport = :$p")" ]]; then
+            echo -e "${RED}SSH is not listening on port $p.${NC}"
+            _ssh_revert "$backup_dir"
+            pause; return
+        fi
+    done
+
     echo ""
-    echo -e "${RED}IMPORTANT: Open ANOTHER terminal and test SSH login before confirming!${NC}"
-    read -p "Have you confirmed SSH login works from another terminal? (y/N): " ssh_test
-    if [[ "$ssh_test" =~ ^[yY]$ ]]; then
-        sudo systemctl restart ssh
+    echo -e "${RED}IMPORTANT: Open ANOTHER terminal and test SSH login on port $new_port before confirming!${NC}"
+    echo -e "${YELLOW}Without confirmation the old settings come back automatically in 3 minutes.${NC}"
+    local ssh_test=""
+    read -t 170 -p "Have you confirmed SSH login works from another terminal? (y/N): " ssh_test
+    echo ""
+    if [[ ! "$ssh_test" =~ ^[yY]$ ]]; then
+        _ssh_revert "$backup_dir"
+    elif sudo systemctl stop "$SSH_REVERT_UNIT.timer" 2>/dev/null; then
         log_action "SSH config changed - Port:$new_port MaxAuthTries:$new_maxtries LoginGraceTime:$new_grace MaxSessions:$new_maxsess"
         echo -e "${GREEN}SSH configuration applied successfully.${NC}"
+        [[ ${#added_ports[@]} -gt 0 ]] && echo -e "${YELLOW}Firewall rules for the old port were kept. Delete them in the Firewall menu if unused.${NC}"
     else
-        echo -e "${RED}Reverting to backup for safety...${NC}"
-        sudo cp "$backup_file" /etc/ssh/sshd_config
-        sudo systemctl restart ssh
-        echo -e "${YELLOW}Config reverted. SSH restarted on original settings.${NC}"
+        echo -e "${RED}Too late: the old settings were already restored.${NC}"
     fi
     pause
 }
@@ -1407,8 +1556,8 @@ ssh_config_menu() {
         echo -e "${YELLOW}=== SSH Configuration ===${NC}"
         echo "Tip: Press 'b' to go back, 'e' to exit"
         local cur_port
-        cur_port=$(grep -E "^Port " /etc/ssh/sshd_config 2>/dev/null | awk '{print $2}' || echo "22")
-        echo -e "Current port: ${GREEN}$cur_port${NC}"
+        cur_port=$(_sshd_value port)
+        echo -e "Current port: ${GREEN}${cur_port:-unknown}${NC}"
         echo ""
         echo "1) View current SSH config"
         echo "2) Change SSH settings (wizard)"
@@ -1419,13 +1568,13 @@ ssh_config_menu() {
 
         read -p "Select: " choice
         case $choice in
-            1) grep -vE "^#|^$" /etc/ssh/sshd_config 2>/dev/null; pause ;;
+            1) sudo grep -vE "^#|^$" /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf 2>/dev/null; pause ;;
             2) ssh_change_settings ;;
             3) sudo sshd -t && echo -e "${GREEN}Config OK${NC}" || echo -e "${RED}Config has errors!${NC}"; pause ;;
             4)
                 read -p "Restart SSH service? (y/N): " confirm
                 if [[ "$confirm" =~ ^[yY]$ ]]; then
-                    sudo systemctl restart ssh
+                    sudo sshd -t && sudo systemctl restart ssh
                     sudo ss -tlnp | grep ssh
                 fi
                 pause ;;
@@ -1536,15 +1685,12 @@ dns_menu() {
                     pause; continue
                 fi
                 
-                sudo sed -i "/^\[Resolve\]/,/^$/s/^DNS=.*/DNS=$primary_dns ${secondary_dns:-}/" /etc/systemd/resolved.conf
-                [[ -z "${secondary_dns}" ]] && sudo sed -i "s/^DNS=.*/DNS=$primary_dns/" /etc/systemd/resolved.conf
-                [[ -n "${secondary_dns}" ]] && sudo sed -i "s/^DNS=.*/DNS=$primary_dns $secondary_dns/" /etc/systemd/resolved.conf
-                [[ -n "${fallback_dns}" ]] && (grep -q "^FallbackDNS=" /etc/systemd/resolved.conf && sudo sed -i "s/^FallbackDNS=.*/FallbackDNS=$fallback_dns/" /etc/systemd/resolved.conf || echo "FallbackDNS=$fallback_dns" | sudo tee -a /etc/systemd/resolved.conf > /dev/null)
+                if [[ ! "$primary_dns$secondary_dns$fallback_dns" =~ ^[0-9a-fA-F.:]+$ ]]; then
+                    echo -e "${RED}DNS servers must be IP addresses${NC}"
+                    pause; continue
+                fi
                 
-                sudo systemctl restart systemd-resolved
-                echo -e "${GREEN}DNS configuration updated${NC}"
-                log_action "DNS changed to: $primary_dns ${secondary_dns:-} (Fallback: ${fallback_dns:-none})"
-                pause
+                _apply_dns "$primary_dns${secondary_dns:+ $secondary_dns}" "$fallback_dns" "Custom"
                 ;;
             2)
                 _apply_dns "8.8.8.8 1.1.1.1" "9.9.9.9" "Public DNS"
@@ -1558,9 +1704,12 @@ dns_menu() {
             5)
                 echo -e "${YELLOW}Resetting DNS to DHCP...${NC}"
                 sudo sed -i "s/^DNS=.*/# DNS=/; s/^FallbackDNS=.*/# FallbackDNS=/" /etc/systemd/resolved.conf
-                sudo systemctl restart systemd-resolved
-                echo -e "${GREEN}DNS reset to DHCP defaults${NC}"
-                log_action "DNS reset to DHCP defaults"
+                if sudo systemctl restart systemd-resolved; then
+                    echo -e "${GREEN}DNS reset to DHCP defaults${NC}"
+                    log_action "DNS reset to DHCP defaults"
+                else
+                    echo -e "${RED}✗ Could not restart systemd-resolved${NC}"
+                fi
                 pause
                 ;;
             6) break ;;
@@ -1571,34 +1720,39 @@ dns_menu() {
     done
 }
 
+# Set DNS in resolved.conf. An empty fallback leaves the current FallbackDNS as it is.
 _apply_dns() {
     local dns_servers="$1" fallback_dns="$2" preset_name="$3"
-    
+    local conf=/etc/systemd/resolved.conf setting
+
+    if ! systemctl is-active --quiet systemd-resolved; then
+        echo -e "${RED}systemd-resolved is not running on this server, so DNS cannot be set here.${NC}"
+        pause; return
+    fi
+
     echo -e "${YELLOW}Applying $preset_name DNS configuration...${NC}"
-    
-    # Create backup
-    sudo cp /etc/systemd/resolved.conf /etc/systemd/resolved.conf.bak.$(date +%s)
-    
-    # Update DNS settings
-    if grep -q "^DNS=" /etc/systemd/resolved.conf; then
-        sudo sed -i "s/^DNS=.*/DNS=$dns_servers/" /etc/systemd/resolved.conf
-    else
-        sudo sed -i "/\[Resolve\]/a DNS=$dns_servers" /etc/systemd/resolved.conf
+
+    if [[ -f "$conf" ]]; then
+        sudo cp "$conf" "$conf.bak.$(date +%s)"
     fi
-    
-    if grep -q "^FallbackDNS=" /etc/systemd/resolved.conf; then
-        sudo sed -i "s/^FallbackDNS=.*/FallbackDNS=$fallback_dns/" /etc/systemd/resolved.conf
+    grep -q '^\[Resolve\]' "$conf" 2>/dev/null || echo "[Resolve]" | sudo tee -a "$conf" > /dev/null
+
+    for setting in "DNS=$dns_servers" ${fallback_dns:+"FallbackDNS=$fallback_dns"}; do
+        if grep -q "^${setting%%=*}=" "$conf"; then
+            sudo sed -i "s/^${setting%%=*}=.*/$setting/" "$conf"
+        else
+            sudo sed -i "/^\[Resolve\]/a $setting" "$conf"
+        fi
+    done
+
+    if grep -qxF "DNS=$dns_servers" "$conf" && sudo systemctl restart systemd-resolved; then
+        echo -e "${GREEN}✓ $preset_name DNS applied successfully${NC}"
+        echo -e "${YELLOW}DNS Servers:${NC} $dns_servers"
+        echo -e "${YELLOW}Fallback DNS:${NC} ${fallback_dns:-unchanged}"
+        log_action "DNS changed to $preset_name: $dns_servers (Fallback: ${fallback_dns:-unchanged})"
     else
-        sudo sed -i "/\[Resolve\]/a FallbackDNS=$fallback_dns" /etc/systemd/resolved.conf
+        echo -e "${RED}✗ Failed to apply $preset_name DNS${NC}"
     fi
-    
-    # Restart systemd-resolved
-    sudo systemctl restart systemd-resolved
-    
-    echo -e "${GREEN}✓ $preset_name DNS applied successfully${NC}"
-    echo -e "${YELLOW}DNS Servers:${NC} $dns_servers"
-    echo -e "${YELLOW}Fallback DNS:${NC} $fallback_dns"
-    log_action "DNS changed to $preset_name: $dns_servers (Fallback: $fallback_dns)"
     pause
 }
 
@@ -1646,8 +1800,9 @@ network_test_menu() {
                 pause
                 ;;
             6)
-                echo -e "${YELLOW}Testing network speed (downloading 1MB from Google)...${NC}"
-                curl -o /dev/null -s -w "Speed: %{speed_download} bytes/sec\nTime: %{time_total}s\n" https://www.google.com
+                echo -e "${YELLOW}Testing network speed (downloading 10 MB from Cloudflare)...${NC}"
+                curl -f -o /dev/null -sS --max-time 60 -w "%{speed_download} %{time_total}\n" "https://speed.cloudflare.com/__down?bytes=10000000" \
+                    | awk '$1 > 0 { printf "Speed: %.1f Mbit/s\nTime: %.1f s\n", $1 * 8 / 1000000, $2 }'
                 pause
                 ;;
             7)
@@ -1669,7 +1824,7 @@ network_test_menu() {
                 ;;
             8)
                 echo -e "${YELLOW}Current DNS Configuration:${NC}"
-                systemd-resolve --status | grep -A 20 "^[^ ]"
+                resolvectl status --no-pager 2>/dev/null || systemd-resolve --status --no-pager
                 pause
                 ;;
             9) break ;;
@@ -1800,11 +1955,7 @@ backup_menu() {
 
         read -p "Select: " choice
         case $choice in
-            1)  BACKUP_FILE="/tmp/compose-backup-$(date +%F).tar.gz"
-                tar -czf "$BACKUP_FILE" "$BASE_DIR" 2>/dev/null \
-                    && echo -e "${GREEN}Backup saved: $BACKUP_FILE${NC}" \
-                    || echo -e "${RED}Backup failed${NC}"
-                pause ;;
+            1)  backup_compose_files ;;
             2)  backup_docker_volumes ;;
             3)  db_backup_menu ;;
             4)  break ;;
@@ -1890,8 +2041,15 @@ main_menu() {
             continue
         fi
 
+        if [[ "$choice" =~ ^[eE]$ ]]; then
+            exit 0
+        fi
+
+        # Only plain numbers may reach the arithmetic comparisons below
+        [[ "$choice" =~ ^[0-9]{1,4}$ ]] && choice=$((10#$choice)) || choice=0
+
         local proj_count=${#projects[@]}
-        if [[ "$choice" =~ ^[0-9]+$ ]] && [[ $choice -ge 1 && $choice -le $proj_count ]]; then
+        if [[ $choice -ge 1 && $choice -le $proj_count ]]; then
             project_menu "${projects[$((choice-1))]}"
         elif [[ $choice -eq $((proj_count+1)) ]]; then
             monitoring_menu
@@ -1910,8 +2068,6 @@ main_menu() {
         elif [[ $choice -eq $((proj_count+8)) ]]; then
             self_update
         elif [[ $choice -eq $((proj_count+9)) ]]; then
-            exit 0
-        elif [[ "$choice" =~ ^[eE]$ ]]; then
             exit 0
         else
             echo "Invalid option"
