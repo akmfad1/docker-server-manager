@@ -1,5 +1,5 @@
 #!/bin/bash
-# Version: 1.0.6
+# Version: 1.1.0
 # Docker Server Manager - https://github.com/akmfad1/docker-server-manager
 
 GITHUB_REPO="akmfad1/docker-server-manager"
@@ -259,6 +259,46 @@ _backup_dir() {
     (umask 077; mkdir -p "$dir") && echo "$dir"
 }
 
+# Let the user pick a file from BASE_DIR/backups/$1 and print its path. Fails when nothing was picked.
+_pick_backup() {
+    local dir="$BASE_DIR/backups/$1" files file COLUMNS=1
+    mapfile -t files < <(find "$dir" -maxdepth 1 -name '*_backup_*.gz' -printf '%T@ %f\n' 2>/dev/null | sort -rn | cut -d' ' -f2-)
+    if [[ ${#files[@]} -eq 0 ]]; then
+        echo -e "${RED}No backups found in $dir${NC}" >&2
+        pause; return 1
+    fi
+    local PS3="Select backup to restore, newest first: "
+    select file in "${files[@]}" "Back"; do
+        [[ -n "$file" && "$file" != "Back" ]] && echo "$dir/$file"
+        return
+    done
+}
+
+_confirm_restore() {
+    local answer
+    echo ""
+    read -p "This cannot be undone. Type 'restore' to continue: " answer
+    [[ "$answer" == "restore" ]] || { echo "Cancelled. Nothing was changed."; return 1; }
+}
+
+_volume_backup() {
+    local vol="$1" backup_dir backup_file size
+    backup_dir=$(_backup_dir volumes) || return 1
+    backup_file="$backup_dir/volume_backup_${vol}_$(date +%Y%m%d_%H%M%S).tar.gz"
+
+    echo -e "${YELLOW}Backing up volume: $vol${NC}"
+    if docker run --rm -v "$vol":/volume -v "$backup_dir":/backup alpine sh -c 'umask 077; tar -czf "$1" -C /volume ./' sh "/backup/$(basename "$backup_file")"; then
+        size=$(du -h "$backup_file" | awk '{print $1}')
+        echo -e "${GREEN}✓ Backup saved: $backup_file ($size)${NC}"
+        log_action "Docker volume backup: $vol -> $(basename "$backup_file") ($size)"
+    else
+        echo -e "${RED}✗ Backup of volume $vol failed! See the error above.${NC}"
+        log_action "Docker volume backup FAILED: $vol"
+        rm -f "$backup_file"
+        return 1
+    fi
+}
+
 backup_docker_volumes() {
     clear
     echo -e "${YELLOW}=== Docker Volumes Backup ===${NC}"
@@ -275,32 +315,48 @@ backup_docker_volumes() {
     echo -e "${YELLOW}Available volumes:${NC}"
     local PS3="Select volume to backup (0 to cancel): "
     select vol in "${volumes[@]}" "Back"; do
-        if [[ "$vol" == "Back" || -z "$vol" ]]; then
-            break
-        elif [[ -n "$vol" ]]; then
-            local backup_dir backup_file
-            backup_dir=$(_backup_dir volumes) || { pause; return; }
-            backup_file="$backup_dir/volume_backup_${vol}_$(date +%Y%m%d_%H%M%S).tar.gz"
-            
-            echo -e "${YELLOW}Backing up volume: $vol${NC}"
-            echo -e "${YELLOW}Output: $backup_file${NC}"
-            echo ""
-            
-            if docker run --rm -v "$vol":/volume -v "$backup_dir":/backup alpine sh -c 'umask 077; tar -czf "$1" -C /volume ./' sh "/backup/$(basename "$backup_file")"; then
-                local size=$(du -h "$backup_file" | awk '{print $1}')
-                echo -e "${GREEN}✓ Backup completed successfully!${NC}"
-                echo -e "${GREEN}Size: $size${NC}"
-                log_action "Docker volume backup: $vol -> $(basename "$backup_file") ($size)"
-            else
-                echo -e "${RED}✗ Backup failed!${NC}"
-                rm -f "$backup_file"
-            fi
-            pause
-            break
-        else
-            echo "Invalid selection"
-        fi
+        [[ "$vol" == "Back" || -z "$vol" ]] && return
+        _volume_backup "$vol"
+        pause
+        break
     done
+}
+
+restore_docker_volume() {
+    clear
+    echo -e "${YELLOW}=== Restore a Docker Volume ===${NC}"
+    echo ""
+    local file vol users
+    file=$(_pick_backup volumes) || return
+    vol=$(basename "$file" | sed -E 's/^volume_backup_(.*)_[0-9]+_[0-9]+\.tar\.gz$/\1/')
+
+    users=$(docker ps --filter "volume=$vol" --format '{{.Names}}')
+    if [[ -n "$users" ]]; then
+        echo -e "${RED}Volume $vol is in use. Stop these containers first:${NC}"
+        echo "$users"
+        pause; return
+    fi
+    if ! tar -tzf "$file" > /dev/null; then
+        echo -e "${RED}✗ The backup file is damaged. Nothing was changed.${NC}"
+        pause; return
+    fi
+
+    echo ""
+    if docker volume inspect "$vol" &>/dev/null; then
+        echo -e "${YELLOW}Everything in volume ${RED}$vol${YELLOW} will be deleted and replaced by $(basename "$file").${NC}"
+    else
+        echo -e "${YELLOW}Volume $vol does not exist and will be created.${NC}"
+    fi
+    _confirm_restore || { pause; return; }
+
+    if docker run --rm -v "$vol":/volume -v "$(dirname "$file")":/backup:ro alpine sh -c 'find /volume -mindepth 1 -delete && tar -xzf "$1" -C /volume' sh "/backup/$(basename "$file")"; then
+        echo -e "${GREEN}✓ Volume $vol restored.${NC}"
+        log_action "Docker volume restore: $vol <- $(basename "$file")"
+    else
+        echo -e "${RED}✗ Restore failed! Volume $vol may be incomplete. See the error above.${NC}"
+        log_action "Docker volume restore FAILED: $vol <- $(basename "$file")"
+    fi
+    pause
 }
 
 manage_docker_logs() {
@@ -584,6 +640,23 @@ _db_engine() {
     esac
 }
 
+# Runs inside a MySQL/MariaDB container: find the root password, exit 42 when it is not known
+MYSQL_LOGIN='p="${MYSQL_PWD:-${MARIADB_ROOT_PASSWORD:-$MYSQL_ROOT_PASSWORD}}"
+    f="${MARIADB_ROOT_PASSWORD_FILE:-$MYSQL_ROOT_PASSWORD_FILE}"
+    if [ -z "$p" ] && [ -n "$f" ]; then p=$(cat "$f"); fi
+    [ -n "$p" ] || [ -n "${MYSQL_PWD+set}" ] || exit 42
+    export MYSQL_PWD="$p"'
+
+# Print "name engine" for every running database container, detected by image, then by name
+_db_containers() {
+    local name image engine
+    while read -r name image; do
+        engine=$(_db_engine "$image")
+        engine="${engine:-$(_db_engine "$name")}"
+        [[ -n "$engine" ]] && echo "$name $engine"
+    done < <(docker ps --format "{{.Names}} {{.Image}}")
+}
+
 # Dump all databases of a container to a gzip file. Fails when the dump itself fails, not only gzip.
 # Passwords are read inside the container. Returns 42 when no MySQL root password is known;
 # call again with MYSQL_PWD set in that case.
@@ -593,11 +666,7 @@ _db_dump() {
         postgres)
             cmd='exec pg_dumpall -U "${POSTGRES_USER:-postgres}"' ;;
         mysql)
-            cmd='p="${MYSQL_PWD:-${MARIADB_ROOT_PASSWORD:-$MYSQL_ROOT_PASSWORD}}"
-                f="${MARIADB_ROOT_PASSWORD_FILE:-$MYSQL_ROOT_PASSWORD_FILE}"
-                if [ -z "$p" ] && [ -n "$f" ]; then p=$(cat "$f"); fi
-                [ -n "$p" ] || [ -n "${MYSQL_PWD+set}" ] || exit 42
-                export MYSQL_PWD="$p"
+            cmd="$MYSQL_LOGIN"'
                 exec "$(command -v mariadb-dump || command -v mysqldump)" -uroot --all-databases --single-transaction --routines --events' ;;
         mongo)
             cmd='if [ -n "$MONGO_INITDB_ROOT_USERNAME" ]; then
@@ -612,70 +681,147 @@ _db_dump() {
     )
 }
 
+# Same status as _db_dump
+_db_backup() {
+    local container="$1" engine="$2" ext="sql.gz" backup_dir backup_file status size
+    backup_dir=$(_backup_dir db) || return 1
+    [[ "$engine" == "mongo" ]] && ext="archive.gz"
+    backup_file="$backup_dir/${engine}_backup_${container}_$(date +%Y%m%d_%H%M%S).${ext}"
+
+    echo -e "${YELLOW}Backing up $engine: $container${NC}"
+    _db_dump "$container" "$engine" "$backup_file"; status=$?
+    if [[ $status -eq 0 ]]; then
+        size=$(du -h "$backup_file" | awk '{print $1}')
+        echo -e "${GREEN}✓ Backup saved: $backup_file ($size)${NC}"
+        log_action "DB backup: $engine $container -> $(basename "$backup_file") ($size)"
+    else
+        [[ $status -eq 42 ]] && echo -e "${YELLOW}The root password is not in the settings of $container.${NC}"
+        echo -e "${RED}✗ Backup of $container failed! See the error above.${NC}"
+        log_action "DB backup FAILED: $engine $container"
+        rm -f "$backup_file"
+    fi
+    return $status
+}
+
 db_backup_menu() {
     clear
     echo -e "${YELLOW}=== Database Backup ===${NC}"
     echo ""
 
-    # Auto-detect database containers by image, then by name
-    local name image engine db_containers=()
-    local -A engines=()
-    while read -r name image; do
-        engine=$(_db_engine "$image")
-        engine="${engine:-$(_db_engine "$name")}"
-        if [[ -n "$engine" ]]; then
-            db_containers+=("$name")
-            engines[$name]="$engine"
-        fi
-    done < <(docker ps --format "{{.Names}} {{.Image}}")
-
-    if [[ ${#db_containers[@]} -eq 0 ]]; then
+    local containers item container engine mysql_pass
+    mapfile -t containers < <(_db_containers)
+    if [[ ${#containers[@]} -eq 0 ]]; then
         echo -e "${RED}No database containers detected (postgres/mysql/mariadb/mongo).${NC}"
         pause; return
     fi
 
-    local backup_dir
-    backup_dir=$(_backup_dir db) || { pause; return; }
-
     echo -e "${YELLOW}Detected database containers:${NC}"
     local PS3="Select container to backup: "
-    select container in "${db_containers[@]}" "Back"; do
-        [[ "$container" == "Back" || -z "$container" ]] && return
-
-        local ext="sql.gz" backup_file status size mysql_pass
-        engine="${engines[$container]}"
-        [[ "$engine" == "mongo" ]] && ext="archive.gz"
-        backup_file="$backup_dir/${engine}_backup_${container}_$(date +%Y%m%d_%H%M%S).${ext}"
-
-        echo -e "${YELLOW}Backing up $engine: $container${NC}"
-        _db_dump "$container" "$engine" "$backup_file"; status=$?
-        if [[ $status -eq 42 ]]; then
+    select item in "${containers[@]}" "Back"; do
+        [[ "$item" == "Back" || -z "$item" ]] && return
+        read -r container engine <<< "$item"
+        _db_backup "$container" "$engine"
+        if [[ $? -eq 42 ]]; then
             read -rsp "Enter MySQL root password (empty if none): " mysql_pass; echo ""
-            MYSQL_PWD="$mysql_pass" _db_dump "$container" "$engine" "$backup_file"; status=$?
+            MYSQL_PWD="$mysql_pass" _db_backup "$container" "$engine"
         fi
-
-        if [[ $status -eq 0 ]]; then
-            size=$(du -h "$backup_file" | awk '{print $1}')
-            echo -e "${GREEN}✓ Backup saved: $(basename "$backup_file") ($size)${NC}"
-            log_action "DB backup: $engine $container -> $(basename "$backup_file") ($size)"
-        else
-            echo -e "${RED}✗ Backup failed! See the error above.${NC}"
-            log_action "DB backup FAILED: $engine $container"
-            rm -f "$backup_file"
-        fi
-
-        echo ""
-        echo -e "${YELLOW}Backup directory: $backup_dir${NC}"
-        ls -lh "$backup_dir" 2>/dev/null
         pause
         break
     done
 }
 
+# Load a dump made by _db_dump. $4 is the list of databases in it (postgres only).
+_db_restore() {
+    local container="$1" engine="$2" file="$3" databases="$4" edit="" cmd
+    case "$engine" in
+        postgres)
+            # pg_dumpall output expects an empty server. Existing roles are kept and updated, and the databases
+            # of the dump are dropped just before the first \connect, so an error above that line changes no data.
+            edit='1,/^\\connect /{
+                s/^CREATE ROLE .*;$/DO $do$ BEGIN & EXCEPTION WHEN duplicate_object THEN NULL; END $do$;/
+                /^\\connect /i\
+SELECT format('"'ALTER DATABASE %I IS_TEMPLATE false'"', datname), format('"'DROP DATABASE %I WITH (FORCE)'"', datname) FROM pg_database WHERE datname = ANY (string_to_array(:'"'dbs'"', chr(10))) \\gexec\
+SELECT '"'CREATE DATABASE postgres'"' WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = '"'postgres'"') \\gexec
+            }'
+            cmd='exec psql -X -q -o /dev/null -v ON_ERROR_STOP=1 -v dbs="$1" -U "${POSTGRES_USER:-postgres}" -d template1' ;;
+        mysql)
+            # The dump also replaces the user tables; they are only read again after a flush
+            edit='$a FLUSH PRIVILEGES;'
+            cmd="$MYSQL_LOGIN"'
+                exec "$(command -v mariadb || command -v mysql)" -uroot' ;;
+        mongo)
+            cmd='if [ -n "$MONGO_INITDB_ROOT_USERNAME" ]; then
+                    exec mongorestore --archive --drop --stopOnError --authenticationDatabase admin -u "$MONGO_INITDB_ROOT_USERNAME" -p "$MONGO_INITDB_ROOT_PASSWORD"
+                fi
+                exec mongorestore --archive --drop --stopOnError' ;;
+    esac
+    (
+        set -o pipefail
+        gunzip -c "$file" | LC_ALL=C sed "$edit" | docker exec -i ${MYSQL_PWD+-e MYSQL_PWD} "$container" sh -c "$cmd" sh "$databases"
+    )
+}
+
+db_restore_menu() {
+    clear
+    echo -e "${YELLOW}=== Restore a Database ===${NC}"
+    echo ""
+    local file engine container list="" databases
+    file=$(_pick_backup db) || return
+    read -r engine container < <(basename "$file" | sed -E 's/^([a-z]+)_backup_(.*)_[0-9]+_[0-9]+\.[a-z.]+$/\1 \2/')
+
+    if [[ "$(docker inspect -f '{{.State.Running}}' "$container" 2>/dev/null)" != "true" ]]; then
+        echo -e "${RED}Container $container is not running. Start it first.${NC}"
+        pause; return
+    fi
+    if [[ "$(docker inspect -f '{{.Config.Image}}' "$container")" == *timescale* ]]; then
+        echo -e "${RED}TimescaleDB needs its own restore steps and is not supported here.${NC}"
+        pause; return
+    fi
+
+    echo "Checking the backup file..."
+    case "$engine" in
+        postgres) list='s/^\\connect -reuse-previous=on "dbname='"'\(.*\)'"'"$/\1/p; s/^\\connect \([^-].*\)/\1/p' ;;
+        mysql)    list='s/^CREATE DATABASE .*EXISTS\*\/ `\(.*\)` .*/\1/p' ;;
+    esac
+    if ! databases=$(set -o pipefail; gunzip -c "$file" | LC_ALL=C sed -n "$list"); then
+        echo -e "${RED}✗ The backup file is damaged. Nothing was changed.${NC}"
+        pause; return
+    fi
+    [[ "$engine" == "postgres" ]] && databases=$(grep -vx template1 <<< "$databases" | sort -u)
+
+    echo ""
+    echo -e "${YELLOW}Container ${RED}$container${YELLOW} will be overwritten by $(basename "$file"):${NC}"
+    [[ -n "$databases" ]] && echo "  - ${databases//$'\n'/$'\n'  - }"
+    case "$engine" in
+        postgres) echo "These databases are deleted and created again." ;;
+        mysql)    echo "Tables in the backup are replaced. Tables created after the backup stay." ;;
+        mongo)    echo "Collections in the backup are replaced. Collections created after the backup stay." ;;
+    esac
+    echo "Database users and passwords also go back to the time of the backup."
+    echo "Stop the apps that use it first, and make a new backup if you may need the current data."
+    _confirm_restore || { pause; return; }
+
+    if [[ "$engine" == "mysql" ]]; then
+        docker exec "$container" sh -c "$MYSQL_LOGIN"
+        if [[ $? -eq 42 ]]; then
+            local -x MYSQL_PWD
+            read -rsp "Enter MySQL root password (empty if none): " MYSQL_PWD; echo ""
+        fi
+    fi
+    if _db_restore "$container" "$engine" "$file" "$databases"; then
+        echo -e "${GREEN}✓ $container restored.${NC}"
+        log_action "DB restore: $engine $container <- $(basename "$file")"
+    else
+        echo -e "${RED}✗ Restore failed! The databases may be incomplete. See the error above.${NC}"
+        log_action "DB restore FAILED: $engine $container <- $(basename "$file")"
+    fi
+    pause
+}
+
 # Config files only. Bind-mounted data is larger or deeper and needs the volume/database backup.
 backup_compose_files() {
     local backup_dir backup_file files
-    backup_dir=$(_backup_dir compose) || { pause; return; }
+    backup_dir=$(_backup_dir compose) || return 1
     backup_file="$backup_dir/compose_backup_$(date +%Y%m%d_%H%M%S).tar.gz"
 
     mapfile -d '' -t files < <(cd "$BASE_DIR" && find . -maxdepth 4 \
@@ -683,7 +829,8 @@ backup_compose_files() {
         \( -type f -o -type l \) -size -1025k -print0)
 
     if [[ ${#files[@]} -eq 0 ]]; then
-        echo -e "${RED}No files found in $BASE_DIR${NC}"
+        echo -e "${RED}✗ No files found in $BASE_DIR${NC}"
+        return 1
     elif (umask 077; tar -czf "$backup_file" -C "$BASE_DIR" --null -T <(printf '%s\0' "${files[@]}")); then
         echo -e "${GREEN}✓ Backup saved: $backup_file (${#files[@]} files)${NC}"
         echo -e "${YELLOW}Included: files up to 1 MB, up to 3 folders deep. Databases and data folders are NOT included.${NC}"
@@ -691,7 +838,118 @@ backup_compose_files() {
         log_action "Compose backup: $(basename "$backup_file") (${#files[@]} files)"
     else
         echo -e "${RED}✗ Backup failed! See the error above.${NC}"
+        log_action "Compose backup FAILED"
         rm -f "$backup_file"
+        return 1
+    fi
+}
+
+restore_compose_files() {
+    clear
+    echo -e "${YELLOW}=== Restore Compose Files ===${NC}"
+    echo ""
+    local file changes
+    file=$(_pick_backup compose) || return
+    if ! tar -tzf "$file" > /dev/null; then
+        echo -e "${RED}✗ The backup file is damaged. Nothing was changed.${NC}"
+        pause; return
+    fi
+
+    changes=$(LC_ALL=C tar -dzf "$file" -C "$BASE_DIR" 2>&1 | grep -v ': Mod time differs$' |
+        sed 's/^tar: \(.*\): Warning: Cannot stat.*/\1: missing now, will be created/')
+    if [[ -z "$changes" ]]; then
+        echo -e "${GREEN}The files in $BASE_DIR are the same as this backup. Nothing to restore.${NC}"
+        pause; return
+    fi
+    echo ""
+    echo -e "${YELLOW}These files in ${RED}$BASE_DIR${YELLOW} will be overwritten by $(basename "$file"):${NC}"
+    echo "$changes"
+    _confirm_restore || { pause; return; }
+
+    if tar -xzf "$file" -C "$BASE_DIR"; then
+        echo -e "${GREEN}✓ Compose files restored.${NC} Run 'Up' on the projects to apply them."
+        log_action "Compose restore: $(basename "$file")"
+    else
+        echo -e "${RED}✗ Restore failed! Some files may not be restored. See the error above.${NC}"
+        log_action "Compose restore FAILED: $(basename "$file")"
+    fi
+    pause
+}
+
+# Keep the newest $1 backups of every database, volume and of the compose files. Counted, not by age,
+# so the last good backup stays when new ones fail.
+_prune_backups() {
+    local file
+    find "$BASE_DIR"/backups/{compose,db,volumes} -maxdepth 1 -type f -name '*_backup_*.gz' 2>/dev/null | sort -r |
+        awk -v keep="$1" '{ item = $0; if (sub(/_[0-9]+_[0-9]+\.[a-z.]+$/, "", item) && ++count[item] > keep) print }' |
+        while IFS= read -r file; do
+            rm -f "$file" && echo "Old backup removed: $(basename "$file")"
+        done
+}
+
+# dockermenu backup --all [--keep N]: runs from cron, so it never asks anything. Fails when any part fails.
+backup_all() {
+    local keep="$1" containers volumes item container engine skip failed=0
+
+    backup_compose_files || ((failed++))
+
+    mapfile -t containers < <(_db_containers)
+    for item in "${containers[@]}"; do
+        read -r container engine <<< "$item"
+        _db_backup "$container" "$engine" || ((failed++))
+        # A file copy of a running database is not usable; the dump replaces it
+        skip+=$(docker inspect -f '{{range .Mounts}}{{println .Name}}{{end}}' "$container")$'\n'
+    done
+    [[ -n "${skip//[[:space:]]/}" ]] && echo -e "${YELLOW}Database volumes are not copied, the dumps cover them.${NC}"
+    # Nameless leftovers that no container uses
+    skip+=$(docker volume ls -q -f dangling=true -f label=com.docker.volume.anonymous)
+
+    mapfile -t volumes < <(docker volume ls -q | grep -vxF -e "$skip")
+    for item in "${volumes[@]}"; do
+        _volume_backup "$item" || ((failed++))
+    done
+
+    [[ -n "$keep" ]] && _prune_backups "$keep"
+
+    log_action "Backup of everything finished, failed parts: $failed"
+    if [[ $failed -gt 0 ]]; then
+        echo -e "${RED}✗ $failed part(s) failed. See the errors above.${NC}"
+        return 1
+    fi
+    echo -e "${GREEN}✓ Everything is backed up in $BASE_DIR/backups${NC}"
+}
+
+backup_schedule_menu() {
+    clear
+    echo -e "${YELLOW}=== Daily Backup Schedule ===${NC}"
+    echo ""
+    if ! command -v crontab &>/dev/null; then
+        echo -e "${RED}cron is not installed. Install with: apt install cron${NC}"
+        pause; return
+    fi
+    local mark="# dockermenu-backup" backups current hour job=""
+    backups=$(_backup_dir "") || { pause; return; }
+    current=$(crontab -l 2>/dev/null)
+
+    echo "Backs up compose files, databases and volumes, and keeps the last 7 backups of each."
+    echo -e "Scheduled now: ${GREEN}$(grep -F "$mark" <<< "$current" || echo no)${NC}"
+    [[ -f "${backups}last-run.log" ]] && echo "Last run: $(date -r "${backups}last-run.log" '+%F %H:%M')  $(tail -n 1 "${backups}last-run.log")"
+    echo ""
+    read -p "Hour of the daily backup (0-23), 'off' to remove it, Enter to go back: " hour
+    [[ -z "$hour" ]] && return
+    if [[ "$hour" =~ ^([01]?[0-9]|2[0-3])$ ]]; then
+        job="0 $((10#$hour)) * * * /bin/bash '$(readlink -f "$0")' backup --all --keep 7 > '${backups}last-run.log' 2>&1 $mark"
+    elif [[ "$hour" != "off" ]]; then
+        echo -e "${RED}Invalid hour. Nothing was changed.${NC}"
+        pause; return
+    fi
+
+    if { grep -vF "$mark" <<< "$current"; [[ -z "$job" ]] || echo "$job"; } | crontab -; then
+        echo -e "${GREEN}✓ Schedule saved.${NC}"
+        [[ -n "$job" ]] && echo "$job"
+        log_action "Backup schedule: ${job:-removed}"
+    else
+        echo -e "${RED}✗ Could not save the schedule. See the error above.${NC}"
     fi
     pause
 }
@@ -844,14 +1102,11 @@ apply_arvan_whitelist() {
     pause
 }
 
+# With "batch" nothing is asked: a missing requirement is an error
 check_requirements() {
     # Load config if exists, otherwise run first-run wizard
-    if [[ -f "$CONFIG_FILE" ]]; then
-        load_config
-    else
-        first_run_wizard
-        load_config
-    fi
+    [[ "$1" == "batch" ]] || first_run_wizard
+    load_config
     
     # Verify BASE_DIR exists
     if [[ ! -d "$BASE_DIR" ]]; then
@@ -862,6 +1117,7 @@ check_requirements() {
     # Check Docker installation
     if ! command -v docker &>/dev/null; then
         echo -e "${YELLOW}Docker is not installed.${NC}"
+        [[ "$1" == "batch" ]] && exit 1
         read -p "Install Docker now? (y/N): " confirm
         if [[ "$confirm" =~ ^[yY]$ ]]; then
             install_docker
@@ -1951,14 +2207,22 @@ backup_menu() {
         echo "1) Backup compose files (all projects)"
         echo "2) Backup Docker volumes"
         echo "3) Database backup (pg/mysql/mongo)"
-        echo "4) Back"
+        echo "4) Restore compose files"
+        echo "5) Restore a Docker volume"
+        echo "6) Restore a database"
+        echo "7) Schedule a daily backup"
+        echo "8) Back"
 
         read -p "Select: " choice
         case $choice in
-            1)  backup_compose_files ;;
+            1)  backup_compose_files; pause ;;
             2)  backup_docker_volumes ;;
             3)  db_backup_menu ;;
-            4)  break ;;
+            4)  restore_compose_files ;;
+            5)  restore_docker_volume ;;
+            6)  db_restore_menu ;;
+            7)  backup_schedule_menu ;;
+            8)  break ;;
             b|B) break ;;
             e|E) exit 0 ;;
             *) echo "Invalid option" ;;
@@ -2077,6 +2341,19 @@ main_menu() {
 }
 
 
-check_requirements
-check_update_async
-main_menu
+if [[ $# -eq 0 ]]; then
+    check_requirements
+    check_update_async
+    main_menu
+elif [[ "$*" =~ ^backup\ --all(\ --keep\ [1-9][0-9]*)?$ ]]; then
+    trap - SIGINT
+    PATH="$PATH:/usr/local/bin:/snap/bin"    # cron only has /usr/bin:/bin
+    [[ -t 1 ]] || RED="" GREEN="" YELLOW="" NC=""
+    check_requirements batch
+    backup_all "$4"
+else
+    echo "Usage: dockermenu                           open the menu" >&2
+    echo "       dockermenu backup --all [--keep N]   back up compose files, databases and volumes;" >&2
+    echo "                                            with --keep, remove all but the last N backups of each" >&2
+    exit 2
+fi
