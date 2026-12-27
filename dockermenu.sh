@@ -1,5 +1,5 @@
 #!/bin/bash
-# Version: 1.1.0
+# Version: 1.2.0
 # Docker Server Manager - https://github.com/akmfad1/docker-server-manager
 
 GITHUB_REPO="akmfad1/docker-server-manager"
@@ -7,6 +7,7 @@ GITHUB_RAW="https://raw.githubusercontent.com/${GITHUB_REPO}/main/dockermenu.sh"
 INSTALL_PATH="/usr/local/bin/dockermenu"
 
 CONFIG_FILE="$HOME/.config/dockermenu/config"
+RCLONE_CONF="$HOME/.config/dockermenu/rclone.conf"
 LOG_FILE="/var/log/dockermenu.log"
 BASE_DIR="/root/docker-services"
 UPDATE_CACHE_FILE="/tmp/dockermenu_update_cache"
@@ -876,15 +877,45 @@ restore_compose_files() {
     pause
 }
 
-# Keep the newest $1 backups of every database, volume and of the compose files. Counted, not by age,
-# so the last good backup stays when new ones fail.
+# Read backup paths and print those older than the newest $1 of every database, volume and of the compose files.
+# Counted, not by age, so the last good backup stays when new ones fail.
+_old_backups() {
+    sort -r | awk -v keep="$1" '{ item = $0; if (sub(/_[0-9]+_[0-9]+\.[a-z.]+$/, "", item) && ++count[item] > keep) print }'
+}
+
 _prune_backups() {
     local file
-    find "$BASE_DIR"/backups/{compose,db,volumes} -maxdepth 1 -type f -name '*_backup_*.gz' 2>/dev/null | sort -r |
-        awk -v keep="$1" '{ item = $0; if (sub(/_[0-9]+_[0-9]+\.[a-z.]+$/, "", item) && ++count[item] > keep) print }' |
+    find "$BASE_DIR"/backups/{compose,db,volumes} -maxdepth 1 -type f -name '*_backup_*.gz' 2>/dev/null | _old_backups "$1" |
         while IFS= read -r file; do
             rm -f "$file" && echo "Old backup removed: $(basename "$file")"
         done
+}
+
+_rclone() {
+    rclone --config "$RCLONE_CONF" --contimeout 10s --retries 2 --low-level-retries 3 "$@"
+}
+
+# Copy the backups to the storage set up in s3_setup_menu and keep the newest 30 of each there.
+# Copy, not sync: files lost on this server must stay in the storage.
+_s3_upload() {
+    local keep=30 files old file
+    echo -e "${YELLOW}Uploading backups to S3...${NC}"
+    # Older local files are left out, or they would be uploaded and removed again on every run
+    if ! _rclone copy "$BASE_DIR/backups" dockermenu: --exclude /last-run.log \
+        --exclude-from <(cd "$BASE_DIR/backups" && find . -type f -name '*_backup_*.gz' -printf '/%P\n' | _old_backups "$keep"); then
+        echo -e "${RED}✗ Upload to S3 failed! See the error above. The backups are still in $BASE_DIR/backups${NC}"
+        log_action "S3 upload FAILED"
+        return 1
+    fi
+    echo -e "${GREEN}✓ Backups uploaded to S3${NC}"
+    log_action "S3 upload finished"
+
+    files=$(_rclone lsf -R --files-only dockermenu:) || return 1
+    mapfile -t old < <(_old_backups "$keep" <<< "$files")
+    for file in "${old[@]}"; do
+        _rclone deletefile "dockermenu:$file" || return 1
+        echo "Old backup removed from S3: $file"
+    done
 }
 
 # dockermenu backup --all [--keep N]: runs from cron, so it never asks anything. Fails when any part fails.
@@ -910,6 +941,9 @@ backup_all() {
     done
 
     [[ -n "$keep" ]] && _prune_backups "$keep"
+    if [[ -f "$RCLONE_CONF" ]]; then
+        _s3_upload || ((failed++))
+    fi
 
     log_action "Backup of everything finished, failed parts: $failed"
     if [[ $failed -gt 0 ]]; then
@@ -917,6 +951,75 @@ backup_all() {
         return 1
     fi
     echo -e "${GREEN}✓ Everything is backed up in $BASE_DIR/backups${NC}"
+}
+
+s3_setup_menu() {
+    clear
+    echo -e "${YELLOW}=== Upload Backups to S3 ===${NC}"
+    echo ""
+    echo "Every daily backup and 'dockermenu backup --all' is also encrypted and sent to S3-compatible"
+    echo "storage. The last 30 backups of each item are kept there."
+    echo ""
+    local answer endpoint bucket key secret pass
+    if [[ -f "$RCLONE_CONF" ]]; then
+        echo -e "Uploading now to: ${GREEN}$(sed -n 's/^remote = s3://p' "$RCLONE_CONF")${NC}"
+        read -r -p "Type 'new' to change it, 'off' to stop uploading, Enter to go back: " answer
+        case "$answer" in
+            new) ;;
+            off)
+                mv -f "$RCLONE_CONF" "$RCLONE_CONF.old" && echo "Uploading is off. The settings are kept in $RCLONE_CONF.old"
+                log_action "S3 upload turned off"
+                pause; return ;;
+            *) return ;;
+        esac
+    fi
+    command -v rclone &>/dev/null || _pkg_install rclone
+    command -v rclone &>/dev/null || return
+
+    read -r -p "Endpoint (e.g. https://s3.ir-thr-at1.arvanstorage.ir): " endpoint
+    read -r -p "Bucket and a folder for this server (e.g. my-bucket/server1): " bucket
+    read -r -p "Access key: " key
+    read -rs -p "Secret key (not shown): " secret; echo ""
+    if [[ -z "$endpoint" || -z "$bucket" || -z "$key" || -z "$secret" ]]; then
+        echo -e "${RED}All four are needed. Nothing was changed.${NC}"
+        pause; return
+    fi
+    read -r -p "Encryption password, the old one to read earlier uploads (Enter to make a new one): " pass
+    [[ -n "$pass" ]] || pass=$(head -c 18 /dev/urandom | base64)
+
+    # Written by hand, because 'rclone config create' would show the keys in the process list.
+    # 'rclone obscure -' (password from stdin) is not usable: rclone 1.50 in Ubuntu 20.04 takes "-" as the password.
+    mkdir -p "$(dirname "$RCLONE_CONF")"
+    (umask 077; cat > "$RCLONE_CONF.new" <<EOF
+[s3]
+type = s3
+provider = Other
+endpoint = $endpoint
+access_key_id = $key
+secret_access_key = $secret
+no_check_bucket = true
+
+[dockermenu]
+type = crypt
+remote = s3:$bucket
+password = $(rclone obscure -- "$pass")
+EOF
+    )
+    echo "Checking the connection, up to a minute..."
+    local check=(timeout --foreground 60 rclone --config "$RCLONE_CONF.new" --contimeout 10s --retries 1 --low-level-retries 1)
+    if ! { echo ok | "${check[@]}" rcat dockermenu:connection-test && "${check[@]}" deletefile dockermenu:connection-test; }; then
+        rm -f "$RCLONE_CONF.new"
+        echo -e "${RED}✗ Could not write to the storage. See the error above. Nothing was changed.${NC}"
+        pause; return
+    fi
+    [[ -f "$RCLONE_CONF" ]] && mv -f "$RCLONE_CONF" "$RCLONE_CONF.old"
+    mv -f "$RCLONE_CONF.new" "$RCLONE_CONF"
+    log_action "S3 upload set up: $bucket"
+    echo -e "${GREEN}✓ Saved. The next daily backup or 'dockermenu backup --all' is uploaded too.${NC}"
+    echo ""
+    echo "Encryption password: $pass"
+    echo -e "${RED}Keep it somewhere outside this server. Without it the uploaded backups cannot be opened.${NC}"
+    pause
 }
 
 backup_schedule_menu() {
@@ -932,6 +1035,7 @@ backup_schedule_menu() {
     current=$(crontab -l 2>/dev/null)
 
     echo "Backs up compose files, databases and volumes, and keeps the last 7 backups of each."
+    [[ -f "$RCLONE_CONF" ]] && echo "They are also uploaded to S3."
     echo -e "Scheduled now: ${GREEN}$(grep -F "$mark" <<< "$current" || echo no)${NC}"
     [[ -f "${backups}last-run.log" ]] && echo "Last run: $(date -r "${backups}last-run.log" '+%F %H:%M')  $(tail -n 1 "${backups}last-run.log")"
     echo ""
@@ -2211,7 +2315,8 @@ backup_menu() {
         echo "5) Restore a Docker volume"
         echo "6) Restore a database"
         echo "7) Schedule a daily backup"
-        echo "8) Back"
+        echo "8) Upload backups to S3"
+        echo "9) Back"
 
         read -p "Select: " choice
         case $choice in
@@ -2222,7 +2327,8 @@ backup_menu() {
             5)  restore_docker_volume ;;
             6)  db_restore_menu ;;
             7)  backup_schedule_menu ;;
-            8)  break ;;
+            8)  s3_setup_menu ;;
+            9)  break ;;
             b|B) break ;;
             e|E) exit 0 ;;
             *) echo "Invalid option" ;;
